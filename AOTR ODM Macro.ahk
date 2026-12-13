@@ -87,7 +87,7 @@ DetectHiddenWindows true
 
 ; Raise this when the file changes: a running Nexus with "Update alerts" on
 ; sees the new number, checks the file and asks to reload itself.
-NexusVersion := "1.6"
+NexusVersion := "1.61"
 
 ; GitHub repository (owner/name) whose releases Nexus checks for updates
 NexusRepo := "notfunyda/aotr-nexus"
@@ -113,6 +113,9 @@ class Nexus {
         this.toggleKey := this.Load("toggleKey", "RShift")
         this.toggleFn := ObjBindMethod(this, "ToggleVisible")
         this.accent := "8B5CF6"
+        ; colors of the overlays and the update alert, from the theme (SetTheme)
+        this.pal := {bg: "15131F", text: "F2F0FF", muted: "A09CB8", dim: "6B7280", btn: "2A2740", on: "FFFFFF", dark: 1}
+        this.wbKeys := 0
 
         ; Macro keys share one condition: macro started, not binding a
         ; key, chat closed, and Roblox active (if "Roblox only" is on).
@@ -281,6 +284,10 @@ class Nexus {
 
         ; Web control that draws the interface
         this.wb := this.gui.Add("ActiveX", "x0 y0 w860 h540", "Shell.Explorer").Value
+        ; Ctrl+V, Ctrl+C, Delete... in the page's text boxes (see WebKey)
+        try this.wbKeys := ComObjQuery(this.wb, "{00000117-0000-0000-C000-000000000046}")   ; IOleInPlaceActiveObject
+        OnMessage(0x100, ObjBindMethod(this, "WebKey"))      ; WM_KEYDOWN
+        OnMessage(0x101, ObjBindMethod(this, "WebKey"))      ; WM_KEYUP
         ; Size and center the window now, while it is still hidden
         this.gui.Show("w860 h540 Center Hide")
         this.wb.Silent := true
@@ -1228,19 +1235,19 @@ class Nexus {
         s := A_ScreenDPI / 96
         P(n) => Round(n * s)
         ov := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08000020", "Nexus Overlay")
-        ov.BackColor := "15131F"
+        ov.BackColor := this.pal.bg
         ov.MarginX := 0
         ov.MarginY := 0
         ov.SetFont("s7 bold c" this.accent, "Segoe UI")
         this.ovTitle := ov.Add("Text", "x" P(12) " y" P(7) " w" P(190), "NEXUS  ·  ODM")
-        ov.SetFont("s11 bold c6B7280", "Segoe UI")
+        ov.SetFont("s11 bold c" this.pal.dim, "Segoe UI")
         this.ovDot := ov.Add("Text", "x" P(11) " y" P(20) " w" P(18), "●")
-        ov.SetFont("s10 bold cF2F0FF", "Segoe UI")
+        ov.SetFont("s10 bold c" this.pal.text, "Segoe UI")
         this.ovState := ov.Add("Text", "x" P(29) " y" P(22) " w" P(170), "Macro off")
-        ov.SetFont("s8 norm cA09CB8", "Segoe UI")
+        ov.SetFont("s8 norm c" this.pal.muted, "Segoe UI")
         this.ovInfo := ov.Add("Text", "x" P(12) " y" P(43) " w" P(190), "")
         ; held game keys (only inside the window while "Held keys on overlay" is on)
-        ov.SetFont("s8 bold c6B7280", "Segoe UI")
+        ov.SetFont("s8 bold c" this.pal.dim, "Segoe UI")
         this.ovKeys := ov.Add("Text", "x" P(12) " y" P(61) " w" P(190), "")
         ; the first goal not reached yet (under the held keys line when that's on)
         this.ovGoal := ov.Add("Text", "x" P(12) " y" P(this.ovKeysOn ? 79 : 61) " w" P(190), "")
@@ -1267,13 +1274,13 @@ class Nexus {
             return
         }
         if this.chatting
-            state := "Paused  ·  chat open", color := "F59E0B"
+            state := "Paused  ·  chat open", color := this.Ink("F59E0B")
         else if !this.macroOn
-            state := "Macro off", color := "6B7280"
+            state := "Macro off", color := this.pal.dim
         else if this.hooked
             state := "Hooking", color := this.accent
         else
-            state := "Ready", color := "22C55E"
+            state := "Ready", color := this.Ink("22C55E")
         info := HookName(this.hookSide) "  ·  " (this.hookMode = "toggle" ? "Toggle" : "Hold") "  ·  " KeyLabel(this.hookKey)
         if (this.switchKey != "")
             info .= "  ·  switch " KeyLabel(this.switchKey)
@@ -1283,20 +1290,22 @@ class Nexus {
         for k in this.gameHeld
             held .= (held = "" ? "" : "  ") KeyShort(k)
         keys := (held = "") ? "Holding  ·  nothing" : "Holding  ·  " held
-        kcol := (held = "") ? "6B7280" : this.accent
+        kcol := (held = "") ? this.pal.dim : this.accent
         title := "NEXUS  ·  " ((this.curMap = "" && this.curDiff = "") ? "ODM" : StrUpper(this.WhereText()))
         goal := this.GoalLine()
-        key := state "|" color "|" info "|" this.accent "|" keys "|" title "|" goal
+        key := state "|" color "|" info "|" this.accent "|" keys "|" title "|" goal "|" this.pal.bg this.pal.text this.pal.muted
         if (key != this.ovKey) {
             this.ovState.Value := state
+            this.ovState.SetFont("c" this.pal.text)
             this.ovInfo.Value := info
+            this.ovInfo.SetFont("c" this.pal.muted)
             this.ovDot.SetFont("c" color)
             this.ovTitle.Value := title
             this.ovTitle.SetFont("c" this.accent)
             this.ovKeys.Value := keys
             this.ovKeys.SetFont("c" kcol)
             this.ovGoal.Value := goal
-            this.ovGoal.SetFont("cA09CB8")
+            this.ovGoal.SetFont("c" this.pal.muted)
             this.ovKey := key
         }
         want := this.OverlayHeight()
@@ -2533,7 +2542,7 @@ class Nexus {
         s := A_ScreenDPI / 96
         P(n) => Round(n * s)
         g := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08000020", "Nexus Mission Overlay")
-        g.BackColor := "15131F"
+        g.BackColor := this.pal.bg
         g.MarginX := 0
         g.MarginY := 0
         g.SetFont("s7 bold c" this.accent, "Segoe UI")
@@ -2542,14 +2551,14 @@ class Nexus {
         for v in rows {
             if FileExist(v.icon)
                 g.Add("Picture", "x" P(12) " y" P(y) " w" P(28) " h" P(28), v.icon)
-            g.SetFont("s9 bold c" v.color, "Segoe UI")
+            g.SetFont("s9 bold c" this.Ink(v.color), "Segoe UI")
             g.Add("Text", "x" P(48) " y" P(y + 5) " w" P(186), v.label)
-            g.SetFont("s9 bold cF2F0FF", "Segoe UI")
+            g.SetFont("s9 bold c" this.pal.text, "Segoe UI")
             g.Add("Text", "x" P(234) " y" P(y + 5) " w" P(52) " Right", v.amount)
             y += 34
         }
         if unnamed {
-            g.SetFont("s8 norm cA09CB8", "Segoe UI")
+            g.SetFont("s8 norm c" this.pal.muted, "Segoe UI")
             g.Add("Text", "x" P(14) " y" P(y + 1) " w" P(272), "Rest your mouse on a perk to see its name")
             y += 20
         }
@@ -2632,27 +2641,25 @@ class Nexus {
         s := A_ScreenDPI / 96
         P(n) => Round(n * s)
         g := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08000000", "Nexus Update")
-        g.BackColor := "15131F"
+        g.BackColor := this.pal.bg
         g.MarginX := 0
         g.MarginY := 0
         g.SetFont("s7 bold c" this.accent, "Segoe UI")
         g.Add("Text", "x" P(18) " y" P(14) " w" P(364), "NEXUS  ·  UPDATE")
-        g.SetFont("s11 bold cF2F0FF", "Segoe UI")
+        g.SetFont("s11 bold c" this.pal.text, "Segoe UI")
         g.Add("Text", "x" P(18) " y" P(31) " w" P(364), "New update would you like to download now?")
-        g.SetFont("s8 norm cA09CB8", "Segoe UI")
+        g.SetFont("s8 norm c" this.pal.muted, "Segoe UI")
         g.Add("Text", "x" P(18) " y" P(57) " w" P(364), "v" NexusVersion "  →  v" ver (src = "github" ? "  from GitHub" : "")
             . "   ·   your settings and session carry over")
-        rgb := Integer("0x" this.accent)
-        light := (((rgb >> 16) & 255) * 0.3 + ((rgb >> 8) & 255) * 0.59 + (rgb & 255) * 0.11) > 165
         Btn(x, w, label, bg, fg, answer) {
             g.SetFont("s9 bold c" fg, "Segoe UI")
             b := g.Add("Text", "x" P(x) " y" P(84) " w" P(w) " h" P(32) " Center 0x200 Background" bg, label)
             ; closes once the button is let go, so the release doesn't land in the game
             b.OnEvent("Click", (*) => (KeyWait("LButton", "T2"), this.UpdateAnswer(answer)))
         }
-        Btn(18, 92, "Yes", this.accent, light ? "15131F" : "FFFFFF", "yes")
-        Btn(118, 92, "No", "2A2740", "F2F0FF", "no")
-        Btn(218, 164, "Remind me later", "2A2740", "F2F0FF", "later")
+        Btn(18, 92, "Yes", this.accent, this.pal.on, "yes")
+        Btn(118, 92, "No", this.pal.btn, this.pal.text, "no")
+        Btn(218, 164, "Remind me later", this.pal.btn, this.pal.text, "later")
         g.Show("Hide w" P(400) " h" P(134))
         DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
         this.CaptureMark(g)
@@ -2977,6 +2984,64 @@ class Nexus {
         WinSetTransparent(a >= 255 ? "Off" : a, "ahk_id " this.gui.Hwnd)
     }
 
+    ; The theme's colors for Nexus's own windows: the status overlay, the
+    ; mission overlay and the update alert. Their panel sits between the
+    ; theme's two backgrounds; text and buttons use the theme's text colors.
+    SetTheme(bg, bg2, text, muted, accent, on, dark) {
+        c := []
+        for h in [bg, bg2, text, muted, accent, on] {
+            h := LTrim(Trim(h), "#")
+            if !RegExMatch(h, "^[0-9a-fA-F]{6}$")
+                return 0
+            c.Push(StrUpper(h))
+        }
+        panel := ColorMix(c[1], c[2], 0.5)
+        this.pal := {bg: panel, text: c[3], muted: c[4], on: c[6], dark: (dark = 1) ? 1 : 0
+            , dim: ColorMix(c[4], panel, 0.35), btn: ColorMix(panel, c[3], 0.10)}
+        this.SetAccent(c[5])
+        try this.gui.BackColor := c[1]
+        if this.HasOwnProp("ov") {
+            this.ov.BackColor := panel
+            this.ovKey := ""                     ; the next tick recolors its text
+            try WinRedraw(this.ov)
+        }
+        return 1
+    }
+
+    ; An item or status color, darker on a light theme so it stays readable
+    Ink(hex) => this.pal.dark ? hex : ColorMix(hex, this.pal.text, 0.45)
+
+    ; Editing keys for the page's text boxes. An AutoHotkey window doesn't pass
+    ; keys through the web control's TranslateAccelerator, so Ctrl+V / C / X / A,
+    ; Delete and the arrows never reached the page. Only those are passed on:
+    ; F5 (reload), Backspace (back) or Ctrl+P / N / O would blank or leave the page.
+    WebKey(wParam, lParam, msg, hwnd) {
+        static m := Buffer(48, 0)
+        if (!this.wbKeys || GetKeyState("Alt"))
+            return
+        vk := wParam & 0xFF
+        if (vk = 0x2E || (vk >= 0x23 && vk <= 0x28))                    ; Delete, End, Home, arrows
+            pass := true
+        else if GetKeyState("Ctrl")                                       ; Ctrl+A C V X Y Z, Ctrl+Insert
+            pass := (vk = 0x41 || vk = 0x43 || vk = 0x56 || vk = 0x58 || vk = 0x59 || vk = 0x5A || vk = 0x2D)
+        else
+            pass := (vk = 0x2D && GetKeyState("Shift"))                   ; Shift+Insert
+        if !pass
+            return
+        try {
+            if (WinGetClass(hwnd) != "Internet Explorer_Server")
+                return
+        } catch {
+            return
+        }
+        NumPut("Ptr", hwnd, m, 0), NumPut("UInt", msg, m, A_PtrSize), NumPut("UPtr", wParam, m, A_PtrSize * 2)
+        NumPut("Ptr", lParam, m, A_PtrSize * 3), NumPut("UInt", A_EventInfo, m, A_PtrSize * 4)
+        r := 1
+        try r := ComCall(5, this.wbKeys, "Ptr", m, "Int")              ; TranslateAccelerator
+        if (r = 0)
+            return 0
+    }
+
     ; Tints the Windows 11 window border (and the overlay) with the theme's accent
     SetAccent(hex) {
         hex := LTrim(hex, "#")
@@ -3092,6 +3157,8 @@ class NexusBridge {
         return 1
     }
     SetAccent(hex) => this.app.SetAccent(hex)
+    SetTheme(bg, bg2, text, muted, accent, on, dark) => this.app.SetTheme(String(bg), String(bg2), String(text), String(muted), String(accent), String(on), dark)
+    ClipText() => SubStr(Trim(A_Clipboard), 1, 4000)          ; Save / Import with an empty box
     Drag() {
         DllCall("ReleaseCapture")
         PostMessage(0xA1, 2, 0, , "ahk_id " this.app.gui.Hwnd)
@@ -4354,6 +4421,14 @@ RarityColor(r) => (r = "mythic") ? "FF4D6D" : (r = "legendary") ? "FFB020" : (r 
 
 TypeColor(type, rarity) => (type = "gold") ? "F5C542" : (type = "gems") ? "7DD3FC" : (type = "exp") ? "C4B5FD" : (type = "bpxp") ? "60A5FA" : RarityColor(rarity)
 
+; Two "RRGGBB" colors mixed: t = 0 gives a, 1 gives b
+ColorMix(a, b, t) {
+    x := Integer("0x" a), y := Integer("0x" b), out := 0
+    for sh in [16, 8, 0]
+        out |= Round(((x >> sh) & 255) * (1 - t) + ((y >> sh) & 255) * t) << sh
+    return Format("{:06X}", out)
+}
+
 NumFmt(n) => RegExReplace(n, "\G\d+?(?=(\d{3})+(?:\D|$))", "$0,")
 
 ; A file as base64 text (to show icons in the Nexus window)
@@ -4408,7 +4483,7 @@ body{font-family:'Segoe UI',Tahoma,sans-serif;font-size:13px;-ms-user-select:non
 .dot.on{background:#22c55e;box-shadow:0 0 10px #22c55e}
 .ver{font-size:11px;padding-left:4px}
 .main{position:absolute;left:196px;top:46px;right:0;bottom:0}
-.page{position:absolute;left:0;top:0;right:0;bottom:0;padding:16px 22px 16px 20px;overflow-x:hidden;overflow-y:auto;-ms-overflow-style:-ms-autohiding-scrollbar;opacity:0;pointer-events:none;transform:translateY(12px);transition:opacity .32s ease,transform .32s cubic-bezier(.2,.9,.2,1)}
+.page{position:absolute;left:0;top:0;right:0;bottom:0;padding:16px 22px 16px 20px;overflow-x:hidden;overflow-y:auto;-ms-overflow-style:none;opacity:0;pointer-events:none;transform:translateY(12px);transition:opacity .32s ease,transform .32s cubic-bezier(.2,.9,.2,1)}
 .page.show{opacity:1;pointer-events:auto;transform:translateY(0)}
 .card{border-radius:14px;padding:16px 18px;margin-bottom:12px;transition:background-color .4s,border-color .4s,box-shadow .4s}
 .page.show .card,.sub.show .tile,.page.show .htile{animation:rise .5s cubic-bezier(.2,.9,.2,1) backwards}
@@ -4569,7 +4644,11 @@ input[type=range]::-ms-tooltip{display:none}
 .qrow .qx{width:76px;text-align:right;font-weight:700;font-size:12px}
 .qrow.done .qt{text-decoration:line-through}
 .qrow.shut{opacity:.55}
-.twrap{max-height:300px;overflow-y:auto;margin-top:8px;padding-right:6px}
+.twrap{max-height:300px;overflow-y:auto;-ms-overflow-style:none;margin-top:8px;padding-right:14px}
+.sbar{position:absolute;width:8px;border-radius:4px;z-index:4;opacity:0;visibility:hidden;transition:opacity .3s,visibility .3s,background-color .2s}
+.sbar.on{opacity:1;visibility:visible}
+.sthumb{position:absolute;left:2px;right:2px;top:0;height:30px;border-radius:3px;transition:left .15s,right .15s,background-color .2s}
+.sbar:hover .sthumb,.sbar.drag .sthumb{left:1px;right:1px}
 .trow{display:flex;padding:6px 0;font-size:12px}
 .trow span{flex:1;padding-right:8px}
 .trow span.tn{flex:none;width:70px;font-weight:700}
@@ -4683,7 +4762,7 @@ NexusBody() {
 <div class='row' style='padding-top:0;padding-bottom:0'><div class='grow'><div class='title'>Save current setup</div><div class='desc'>Hook key, hook type, mode, quick switch key, game hook keys, remaps and chords</div></div><input type='text' class='txtin' id='profName' maxlength='20' placeholder='Profile name'><div class='btn profnew' style='margin-left:10px'>Save</div></div>
 </div>
 <div class='card'>
-<div class='row' style='padding-top:0;padding-bottom:0'><div class='grow'><div class='title'>Import a share code</div><div class='desc'>Paste a friend's code here (Ctrl+V), or leave it empty to use your clipboard. It's added as a profile; Load uses it. Code on a profile copies its share code.</div></div><input type='text' class='txtin' id='shareIn' placeholder='NEXUS1-...'><div class='btn shareimp' style='margin-left:10px'>Import</div></div>
+<div class='row' style='padding-top:0;padding-bottom:0'><div class='grow'><div class='title'>Import a share code</div><div class='desc'>Paste a friend's code here (Ctrl+V or right-click), or leave it empty to use your clipboard. It's added as a profile; Load uses it. Code on a profile copies its share code.</div></div><input type='text' class='txtin' id='shareIn' placeholder='NEXUS1-...'><div class='btn shareimp' style='margin-left:10px'>Import</div></div>
 </div>
 <div class='card'><div id='profList'></div></div>
 </div>
@@ -4802,7 +4881,7 @@ NexusBody() {
 </div>
 <div class='sub' id='sub-alerts'>
 <div class='card'>
-<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Discord webhook</div><div class='desc'>Paste a webhook link from your own server (Server Settings, Integrations, Webhooks, Copy Webhook URL). Nexus only posts to it.</div></div><input type='text' class='txtin' id='dcIn' placeholder='https://discord.com/api/webhooks/...'><div class='btn ghost sm dcsave'>Save</div></div>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Discord webhook</div><div class='desc'>Copy a webhook link from your own server (Server Settings, Integrations, Webhooks, Copy Webhook URL), paste it here (Ctrl+V or right-click) and click Save. With the box empty, Save uses your clipboard. Nexus only posts to it.</div></div><input type='text' class='txtin' id='dcIn' placeholder='https://discord.com/api/webhooks/...'><div class='btn ghost sm dcsave'>Save</div></div>
 <div class='row'><div class='grow'><div class='title' id='dcInfo'>No webhook set</div><div class='desc'>The link is kept in Nexus Settings.ini. Anyone with it can post to that channel, so don't share it.</div></div><div class='btn ghost sm dctest'>Test</div><div class='btn ghost sm dcdel'>Remove</div></div>
 <div class='row'><div class='grow'><div class='title'>Rare drops</div><div class='desc'>Legendary and mythic items and perks</div></div><div class='toggle' data-key='dcRare'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Wishlist drops</div><div class='desc'>A perk on your wishlist</div></div><div class='toggle' data-key='dcWish'><div class='knob'></div></div></div>
@@ -4924,7 +5003,8 @@ return 'html,body{background:'+t.bg+'}'
 +'.pchip.sel{border-color:'+a+'}'
 +'.ctip{background:'+t.bg2+';border:1px solid '+line+';color:'+t.text+';box-shadow:0 6px 18px rgba(0,0,0,.3)}'
 +'.rbar .rt{background:'+track+'}.wkh,.qrow .qc{color:'+t.muted+'}.qrow.done .qc{color:'+a+'}'
-+'.trow.next{background:'+rgba(a,.10)+'}.dtag{background:'+rgba(a,.15)+';color:'+a+'}';
++'.trow.next{background:'+rgba(a,.10)+'}.dtag{background:'+rgba(a,.15)+';color:'+a+'}'
++'.sbar:hover,.sbar.drag{background:'+hov+'}.sthumb{background:'+rgba(a,d?.42:.5)+'}.sbar:hover .sthumb,.sbar.drag .sthumb{background:'+a+'}';
 }
 function applyTheme(name){
 if(!THEMES[name])name='midnight';
@@ -4936,7 +5016,7 @@ var s=document.createElement('style');s.id='themeCss';s.type='text/css';
 s.appendChild(document.createTextNode(themeCss(T)));
 document.getElementsByTagName('head')[0].appendChild(s);
 markActive('themeTiles','data-theme',name);
-if(ahk){try{ahk.SetAccent(T.accent);}catch(x){}}
+if(ahk){try{ahk.SetTheme(T.bg,T.bg2,T.text,T.muted,T.accent,T.on,T.dark?1:0);}catch(x){}}
 }
 function markActive(id,attr,val){var c=$(id);if(!c)return;for(var i=0;i<c.children.length;i++){setC(c.children[i],'active',c.children[i].getAttribute(attr)===val);}}
 function buildTiles(){
@@ -4961,7 +5041,7 @@ var navs=document.querySelectorAll('.nav'),i,idx=0,on;
 for(i=0;i<navs.length;i++){on=navs[i].getAttribute('data-page')===id;setC(navs[i],'active',on);if(on)idx=i;}
 $('ind').style.top=(idx*41+9)+'px';
 for(i=0;i<PAGES.length;i++)setC($('page-'+PAGES[i]),'show',PAGES[i]===id);
-curPage=id;
+curPage=id;sbTick();
 if(id==='perks')renderPerks();else if(id==='history')loadHistory();else if(id==='planner')renderPlanner();
 }
 function showSub(id){
@@ -5456,7 +5536,7 @@ for(var k in DEF){if(!NORESET[k])save(k,DEF[k]);}
 if(ahk){try{ahk.SaveSetting('toggleKey',DEF.toggleKey);}catch(x){}}
 S.toggleKey=DEF.toggleKey;syncAll();toast('Settings reset');
 }
-document.oncontextmenu=function(){return false;};
+document.oncontextmenu=function(e){e=e||window.event;var t=e.target||e.srcElement;return !!(t&&t.tagName==='INPUT'&&t.type==='text');};
 document.ondragstart=function(){return false;};
 document.onselectstart=function(e){e=e||window.event;var t=e.target||e.srcElement;return !!(t&&t.tagName==='INPUT');};
 document.onmousedown=function(e){
@@ -5704,7 +5784,7 @@ if(typeof DEF[k]==='number'){var n=parseFloat(v);S[k]=isNaN(n)?DEF[k]:n;}else{S[
 if(!THEMES[S.theme])S.theme=DEF.theme;
 if(!BASE.hasOwnProperty(S.weather))S.weather=DEF.weather;
 cv=$('fx');cx=cv.getContext('2d');
-fit();buildTiles();bindRanges();initNew();syncAll();showPage('home');showSub('theme');startClock();
+fit();buildTiles();bindRanges();initNew();sbInit();syncAll();showPage('home');showSub('theme');startClock();
 try{$('verTxt').textContent='Nexus v'+ahk.Version();}catch(x){}
 try{$('ghRepo').textContent=ahk.Repo();$('ghState').textContent=ahk.GhState();}catch(x){}
 return 1;
@@ -6083,11 +6163,12 @@ list.sort(byChance);dSection(box,chs[c][1],list);
 }
 function renderAlerts(){var s='';if(ahk){try{s=String(ahk.WebhookInfo()||'');}catch(x){}}$('dcInfo').textContent=s?'Connected · '+s:'No webhook set';renderSounds();}
 function dcSave(){
-var v=$('dcIn').value,ok=0;
-if(!v){toast('Paste your webhook link first');return;}
+var v=String($('dcIn').value||'').replace(/^\s+|\s+$/g,''),ok=0,clip=false;
+if(!v){try{v=String(ahk.ClipText()||'');}catch(x){}clip=true;}
+if(!v){toast('Copy your webhook link first, or paste it in the box');return;}
 if(ahk){try{ok=ahk.SetWebhook(v);}catch(x){}}
 if(ok==1){$('dcIn').value='';renderAlerts();toast('Webhook saved · click Test to try it');}
-else toast('That is not a Discord webhook link');
+else toast(clip?'No Discord webhook link on the clipboard':'That is not a Discord webhook link');
 }
 function dcTest(){var ok=0;if(ahk){try{ok=ahk.DcTest();}catch(x){}}toast(ok==1?'Test sent · check your Discord channel':'Save a webhook first');}
 function dcDel(btn){
@@ -6112,6 +6193,43 @@ box.appendChild(row);
 }
 }
 function onSounds(msg){renderSounds();if(msg)toast(String(msg));return 1;}
+var SBS=[];
+function sbMake(sc,host,on){
+var tr=el('div','sbar'),th=el('div','sthumb'),o={sc:sc,tr:tr,th:th,on:on,k:'',drag:null};
+tr.appendChild(th);host.appendChild(tr);
+sc.addEventListener('scroll',function(){sbSync(o);},false);
+th.addEventListener('mousedown',function(e){
+var r=tr.getBoundingClientRect(),q=th.getBoundingClientRect(),room=(r.bottom-r.top)-(q.bottom-q.top);
+o.drag={y:e.clientY,top:sc.scrollTop,k:room>0?(sc.scrollHeight-sc.clientHeight)/room:0};
+setC(tr,'drag',true);e.preventDefault();e.stopPropagation();
+},false);
+tr.addEventListener('mousedown',function(e){
+if(e.target===th)return;
+var q=th.getBoundingClientRect();sc.scrollTop+=(e.clientY<q.top?-1:1)*Math.round(sc.clientHeight*0.85);e.preventDefault();
+},false);
+tr.addEventListener('mousewheel',function(e){sc.scrollTop-=e.wheelDelta||0;e.preventDefault();},false);
+SBS.push(o);return o;
+}
+function sbSync(o){
+var sc=o.sc,ch=sc.clientHeight,sh=sc.scrollHeight,st=sc.scrollTop,trh,thh,top,k;
+if(!(o.on()&&sh>ch+2)){if(o.k!=='off'){setC(o.tr,'on',false);o.k='off';}return;}
+trh=Math.max(20,ch-12);thh=Math.max(28,Math.round(trh*ch/sh));top=Math.round((trh-thh)*Math.min(1,st/Math.max(1,sh-ch)));
+k=sc.offsetTop+','+sc.offsetLeft+','+sc.offsetWidth+','+trh+','+thh+','+top;
+if(k===o.k)return;o.k=k;
+o.tr.style.top=(sc.offsetTop+6)+'px';o.tr.style.left=(sc.offsetLeft+sc.offsetWidth-10)+'px';o.tr.style.height=trh+'px';
+o.th.style.height=thh+'px';o.th.style.top=top+'px';setC(o.tr,'on',true);
+}
+function sbTick(){for(var i=0;i<SBS.length;i++)sbSync(SBS[i]);}
+function sbInit(){
+var m=document.querySelectorAll('.main')[0],i,w;
+if(!m||SBS.length)return;
+for(i=0;i<PAGES.length;i++){(function(p){if(p)sbMake(p,m,function(){return (' '+p.className+' ').indexOf(' show ')>-1;});})($('page-'+PAGES[i]));}
+w=document.querySelectorAll('.twrap');
+for(i=0;i<w.length;i++){(function(sc){var h=sc.parentNode,cs=h.currentStyle||{};if(!cs.position||cs.position==='static')h.style.position='relative';sbMake(sc,h,function(){return sc.offsetWidth>0;});})(w[i]);}
+document.addEventListener('mousemove',function(e){var i,o;for(i=0;i<SBS.length;i++){o=SBS[i];if(o.drag)o.sc.scrollTop=o.drag.top+(e.clientY-o.drag.y)*o.drag.k;}},false);
+document.addEventListener('mouseup',function(){var i;for(i=0;i<SBS.length;i++){if(SBS[i].drag){SBS[i].drag=null;setC(SBS[i].tr,'drag',false);}}},false);
+setInterval(sbTick,250);sbTick();
+}
     )"
 }
 
