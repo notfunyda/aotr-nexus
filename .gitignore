@@ -1,0 +1,8 @@
+# Only Nexus itself is published. Everything else in this folder stays local:
+# Nexus Settings.ini, Nexus Rewards\ (your reward history and icons),
+# test scripts and decompiled files.
+/*
+!/.gitignore
+!/.gitattributes
+!/AOTR ODM Macro.ahk
+!/README.txt
