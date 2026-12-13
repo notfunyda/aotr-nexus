@@ -9,14 +9,18 @@ DetectHiddenWindows true
 ;  Show / hide Nexus : Right Shift (change it in Settings > Window)
 ;  ODM hook          : F by default (change it in the ODM Hook tab).
 ;                      Left hook = Q, right hook = E, double hook = Q + E.
+;                      If you rebound the hooks in game, set the same keys
+;                      under "Game hook keys" (ODM Hook tab).
 ;  Quick switch      : optional key that cycles Left > Right > Double.
 ;  Key remap         : one key in, one key out (Remap tab).
 ;  Chord binds       : one key holds several game keys together while you
 ;                      hold it (Remap tab). No timing, no repeats.
 ;  Held keys         : the status overlay can list the game keys Nexus is
 ;                      holding right now (Settings > Macro).
-;  Profiles          : save / load your macro setup (Profiles tab).
-;  Missions          : reads the reward screen after missions, raids and
+;  Profiles          : save / load your macro setup (Profiles tab). Code
+;                      copies a profile as a share code; a friend pastes it
+;                      into Import code (it's checked like a typed-in setup).
+;  Missions         : reads the reward screen after missions, raids and
 ;                      waves (it never clicks) and shows what you got in the
 ;                      Mission Overlay. Session totals are on Home. Perk names
 ;                      come from the game's tooltips: Nexus briefly moves the
@@ -34,12 +38,26 @@ DetectHiddenWindows true
 ;                      screen's title. Each round is added to
 ;                      "Nexus Rewards\history.csv". Legendary / mythic drops
 ;                      play their own sound.
+;  Round times       : time from one reward screen to the next, per result,
+;                      with gold per hour (Home > By result).
+;  Battle pass       : type in your tier and the XP numbers from the game's
+;                      battle pass screen once (Home); Nexus adds the Battle
+;                      Pass XP it reads after each round.
+;  Perks             : every perk in the game, ticked off as you get them
+;                      ("Nexus Rewards\perks.ini"). Click one to wishlist it:
+;                      a sound plays when it drops (once its name is read).
+;  History           : history.csv by day, result or item, with daily totals.
 ;  Updates           : when this file is saved with a higher NexusVersion,
 ;                      the running Nexus asks "New update would you like to
 ;                      download now?" Yes / No / Remind me later (30 min).
 ;                      Yes restarts it with the new file and keeps your
 ;                      settings, macro state and session. A file with an
 ;                      error is never loaded. (Settings > Window > Update alerts)
+;                      Nexus also asks GitHub (NexusRepo) for its newest
+;                      release at start and every 6 hours. A newer one is
+;                      downloaded, checked for errors and offered the same
+;                      way; Yes keeps the old file in "Nexus Backups".
+;                      (Settings > Window > GitHub updates)
 ;  Panic exit        : F12
 ;
 ;  Macro keys only work after Start Macro, and (with "Roblox only" on)
@@ -53,7 +71,10 @@ DetectHiddenWindows true
 
 ; Raise this when the file changes: a running Nexus with "Update alerts" on
 ; sees the new number, checks the file and asks to reload itself.
-NexusVersion := "1.4"
+NexusVersion := "1.5"
+
+; GitHub repository (owner/name) whose releases Nexus checks for updates
+NexusRepo := "notfunyda/aotr-nexus"
 
 App := Nexus()
 
@@ -83,9 +104,14 @@ class Nexus {
         this.robloxOnly := NumOr(this.Load("robloxOnly", 1), 1)
 
         ; ODM hook: Q = left hook, E = right hook, Q + E = double hook
+        ; (the game keys it sends can be changed, for rebound hooks in game)
         this.hookKey := this.Load("hookKey", "F")
         this.hookSide := this.Load("hookSide", "both")
         this.hookMode := this.Load("hookMode", "hold")
+        this.hookLeft := HookGameKey(this.Load("hookLeftKey", "q"), "q")
+        this.hookRight := HookGameKey(this.Load("hookRightKey", "e"), "e")
+        if (this.hookLeft = this.hookRight)
+            this.hookLeft := "q", this.hookRight := "e"
         this.hookBound := ""
         this.hooked := false
         this.keyHeld := false
@@ -156,6 +182,19 @@ class Nexus {
         this.movGen := 0
         this.LoadItems()
 
+        ; Perk collection ("Nexus Rewards\perks.ini") and wishlist
+        this.wishAlert := NumOr(this.Load("wishAlert", 1), 1)
+        this.wishlist := Map(), this.wishlist.CaseSense := false
+        for n in StrSplit(this.Load("wishlist", ""), "|")
+            if ((n := GamePerkName(n)) != "")
+                this.wishlist[n] := 1
+        this.LoadPerks()
+
+        ; Battle pass progress you typed in; Battle Pass XP read after rounds adds to it
+        this.bpTier := NumOr(this.Load("bpTier", 0), 0)
+        this.bpXp := NumOr(this.Load("bpXp", 0), 0)
+        this.bpMax := NumOr(this.Load("bpMax", 0), 0)
+
         ; Auto-update: reload when this file gets a new NexusVersion
         this.autoUpdate := NumOr(this.Load("autoUpdate", 1), 1)
         this.selfPath := A_ScriptFullPath
@@ -166,7 +205,10 @@ class Nexus {
         this.trackStart := this.sessionStart    ; start of the reward totals (Reset moves it)
         this.ovNote := "", this.ovNoteUntil := 0
         this.upGui := 0, this.upGen := 0, this.upVer := "", this.upStamp := ""
-        this.upSkip := "", this.upSnooze := 0
+        this.upSkip := "", this.upSnooze := 0, this.upSrc := "file"
+        ; GitHub release check (state = the last result, shown in Settings > Window)
+        this.ghUpdate := NumOr(this.Load("ghUpdate", 1), 1)
+        this.gh := {busy: false, manual: false, state: "Not checked yet", ver: "", tag: "", file: ""}
         this.resumed := this.Resume()     ; state handed over by the copy that reloaded
 
         OnExit(ObjBindMethod(this, "OnQuit"))
@@ -243,6 +285,7 @@ class Nexus {
         SetTimer(ObjBindMethod(this, "Tick"), 100)
         SetTimer(ObjBindMethod(this, "MissionTick"), 1000)
         SetTimer(ObjBindMethod(this, "UpdateTick"), 3000)
+        SetTimer(ObjBindMethod(this, "GhAuto"), -20000)
     }
 
     ; The web control runs in old IE7 mode unless told otherwise.
@@ -286,6 +329,12 @@ class Nexus {
                 this.Cue("rare", true)
         } else if (key = "csvLog") {
             this.csvLog := NumOr(value, 1)
+        } else if (key = "wishAlert") {
+            this.wishAlert := NumOr(value, 1)
+            if this.wishAlert
+                this.Cue("wish", true)
+        } else if (key = "ghUpdate") {
+            this.ghUpdate := NumOr(value, 1)
         } else if (key = "sounds") {
             this.sounds := NumOr(value, 1)
             this.Cue("on")
@@ -357,7 +406,7 @@ class Nexus {
     }
 
     ; Binds the ODM hook key. "*" = works with Shift/Ctrl held too.
-    ; The key is blocked from the game; only Q / E are sent.
+    ; The key is blocked from the game; only the game hook keys are sent.
     RebindHook(key) {
         key := Trim(key)
         if (key = "" || this.KeyInUse(key, "hook"))
@@ -426,6 +475,22 @@ class Nexus {
         return true
     }
 
+    ; The game key the hook sends for one side (left / right). 1 = set,
+    ; 2 = not allowed (not a key, F12 / Esc, or the other side's key).
+    SetHookGameKey(side, key) {
+        key := HookGameKey(key, "")
+        if (key = "" || key = ((side = "left") ? this.hookRight : this.hookLeft))
+            return 2
+        this.HookRelease()
+        this.keyHeld := false
+        if (side = "left")
+            this.hookLeft := key
+        else
+            this.hookRight := key
+        IniWrite(key, this.ini, "Nexus", (side = "left") ? "hookLeftKey" : "hookRightKey")
+        return 1
+    }
+
     ; Sets up the remaps from "from>to|from>to" (max 8). Skips any that
     ; clash with another Nexus key. Returns the remaps actually applied.
     ApplyRemaps(str) {
@@ -471,6 +536,7 @@ class Nexus {
     ; Waits for the next key (or middle / side mouse button; right click too
     ; for the hook and quick switch keys).
     ; which = toggle | hook | switch : binds it right away
+    ;         hl | hr                : sets the game key for the left / right hook
     ;         rfrom | rto            : just reports it (the page adds the remap)
     ;         cfrom | cto            : just reports it (the page edits the chord)
     CaptureKey(which := "toggle") {
@@ -485,7 +551,7 @@ class Nexus {
         ih := InputHook("L0 T10")
         ih.KeyOpt("{All}", "ES")
         btns := ["MButton", "XButton1", "XButton2"]
-        if (which = "hook" || which = "switch")
+        if (which = "hook" || which = "switch" || which = "hl" || which = "hr")
             btns.Push("RButton")
         for b in btns
             try Hotkey("*" b, GrabMouse, "On")
@@ -511,6 +577,8 @@ class Nexus {
                 result := key
             } else if (which = "switch" && key = "Backspace") {
                 status := this.RebindSwitch("") ? 1 : 0
+            } else if (which = "hl" || which = "hr") {
+                status := this.SetHookGameKey((which = "hl") ? "left" : "right", key)
             } else if this.KeyInUse(key, which) {
                 status := 2
             } else if (which = "hook") {
@@ -527,6 +595,10 @@ class Nexus {
             result := this.switchKey
         else if (which = "toggle")
             result := this.toggleKey
+        else if (which = "hl")
+            result := this.hookLeft
+        else if (which = "hr")
+            result := this.hookRight
         try Hotkey("~" this.toggleKey, this.toggleFn, "On")
         this.capturing := false
         try this.wnd.onKeyBound(which, result, status)
@@ -575,7 +647,7 @@ class Nexus {
     HookFire() {
         if this.hooked
             return
-        keys := (this.hookSide = "left") ? ["q"] : (this.hookSide = "right") ? ["e"] : ["q", "e"]
+        keys := (this.hookSide = "left") ? [this.hookLeft] : (this.hookSide = "right") ? [this.hookRight] : [this.hookLeft, this.hookRight]
         this.GameDown(keys)
         this.hookSent := keys
         this.hooked := true
@@ -799,6 +871,8 @@ class Nexus {
         IniWrite(this.switchKey, this.ini, sec, "switchKey")
         IniWrite(this.remaps, this.ini, sec, "remaps")
         IniWrite(this.chords, this.ini, sec, "chords")
+        IniWrite(this.hookLeft, this.ini, sec, "hookLeftKey")
+        IniWrite(this.hookRight, this.ini, sec, "hookRightKey")
         names := this.ProfileNames()
         found := false
         for n in names
@@ -827,14 +901,22 @@ class Nexus {
             side := "both"
         if (mode != "toggle")
             mode := "hold"
+        ; profiles from before 1.5 have no game hook keys: keep the current ones
+        hl := HookGameKey(IniRead(this.ini, sec, "hookLeftKey", ""), this.hookLeft)
+        hr := HookGameKey(IniRead(this.ini, sec, "hookRightKey", ""), this.hookRight)
+        if (hl = hr)
+            hl := this.hookLeft, hr := this.hookRight
         this.ReleaseAll()
         this.ApplyRemaps("")             ; free the keys first so the
         this.ApplyChords("")             ; profile's keys can be bound
         this.RebindSwitch("")
         this.hookSide := side
         this.hookMode := mode
+        this.hookLeft := hl, this.hookRight := hr
         IniWrite(side, this.ini, "Nexus", "hookSide")
         IniWrite(mode, this.ini, "Nexus", "hookMode")
+        IniWrite(hl, this.ini, "Nexus", "hookLeftKey")
+        IniWrite(hr, this.ini, "Nexus", "hookRightKey")
         this.RebindHook(hk)
         this.RebindSwitch(sw)
         this.ApplyRemaps(rm)
@@ -857,6 +939,42 @@ class Nexus {
         return 1
     }
 
+    ; A profile as a share code ("NEXUS1-" + its settings as base64 text),
+    ; also put on the clipboard. "" if there's no such profile.
+    ProfileCode(name) {
+        name := CleanName(name)
+        sec := "Profile " name
+        if (name = "" || IniRead(this.ini, sec, "hookKey", "") = "")
+            return ""
+        s := "name=" name
+        for k in ProfileKeys()
+            s .= "`n" k "=" IniRead(this.ini, sec, k, "")
+        code := "NEXUS1-" B64Url(s)
+        A_Clipboard := code
+        return code
+    }
+
+    ; Adds the profile in a share code (from the clipboard if code is empty)
+    ; under a free name. It isn't loaded: Load uses it like any profile.
+    ; Returns the new profile's name, or "" if the code isn't valid.
+    ProfileImport(code) {
+        if (Trim(code) = "")
+            code := A_Clipboard
+        p := ParseShareCode(code)
+        if !IsObject(p)
+            return ""
+        names := this.ProfileNames()
+        base := p["name"], name := base, n := 1
+        while ListHas(names, name)
+            n += 1, name := Trim(SubStr(base, 1, 17)) " " n
+        sec := "Profile " name
+        for k in ProfileKeys()
+            IniWrite(p[k], this.ini, sec, k)
+        names.Push(name)
+        IniWrite(JoinList(names), this.ini, "Nexus", "profiles")
+        return name
+    }
+
     ; ----- Sound cues: short tones made once into the temp folder -----
     MakeSounds() {
         dir := A_Temp "\Nexus Sounds"
@@ -871,6 +989,7 @@ class Nexus {
             WriteTone(dir "\reward.wav", [[784, 60], [988, 60], [1319, 150]], v * 0.8)
             WriteTone(dir "\update.wav", [[660, 70], [880, 70], [660, 120]], v * 0.8)
             WriteTone(dir "\rare.wav", [[988, 70], [1319, 70], [1568, 80], [1976, 240]], v * 0.85)
+            WriteTone(dir "\wish.wav", [[1047, 80], [1568, 80], [2093, 140], [1568, 70], [2093, 260]], v * 0.85)
         }
         this.sndDir := dir
     }
@@ -1309,6 +1428,7 @@ class Nexus {
         if ((known := this.LearnItem(r.id, name)) != "")   ; "RAIDERS CHEST" -> Raider's Chest
             name := known
         r.name := name
+        this.PerkGot(r)
         old := r.id "|" r.rarity "|"
         if this.session.Has(old) {
             this.session[old].count -= r.count
@@ -1366,10 +1486,22 @@ class Nexus {
     AddRound(rewards, show := true) {
         this.LogPending()                 ; an earlier round whose screen end was missed
         this.rounds += 1
+        ; round time: from the previous reward screen to this one, if they are
+        ; 20 s to 30 min apart (longer = a break, not a round)
+        tick := A_TickCount, dur := 0
+        if this.roundLog.Length {
+            prev := this.roundLog[this.roundLog.Length]
+            gap := (prev.HasOwnProp("tick") && prev.tick) ? tick - prev.tick : 0
+            if (gap >= 20000 && gap <= 1800000)
+                dur := gap
+        }
         ; same reward objects as the round itself, so perk names read later show up here too
-        this.roundLog.Push({time: FormatTime(, "yyyy-MM-dd HH:mm:ss"), title: this.rwTitle, rewards: rewards, logged: false})
-        rare := false
+        this.roundLog.Push({time: FormatTime(, "yyyy-MM-dd HH:mm:ss"), title: this.rwTitle, rewards: rewards, logged: false
+            , tick: tick, dur: dur})
+        rare := false, bp := 0
         for r in rewards {
+            if (this.items.Has(r.id) && this.items[r.id].type = "bpxp")
+                bp += r.count
             name := r.HasOwnProp("name") ? r.name : ""
             key := r.id "|" r.rarity "|" name
             if this.session.Has(key)
@@ -1379,6 +1511,8 @@ class Nexus {
             if ((r.rarity = "legendary" || r.rarity = "mythic") && !this.IsCur(r.id))
                 rare := true
         }
+        if bp
+            this.BpAdd(bp)
         if (rare && this.rareAlert)
             this.Cue("rare", true)
         else
@@ -1529,25 +1663,34 @@ class Nexus {
 
     ; This session's rounds grouped by the reward screen's title ("Mission Completed"):
     ; title <tab> rounds <tab> gold <tab> exp <tab> gems <tab> legendary + mythic items <tab> battle pass XP
+    ;       <tab> timed rounds <tab> their total ms <tab> fastest ms <tab> gold in the timed rounds
     TitleList() {
         t := Map(), order := []
         for rd in this.roundLog {
             if !t.Has(rd.title)
-                t[rd.title] := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0}, order.Push(rd.title)
+                t[rd.title] := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, timed: 0, ms: 0, best: 0, tgold: 0}, order.Push(rd.title)
             e := t[rd.title]
             e.rounds += 1
+            d := rd.HasOwnProp("dur") ? rd.dur : 0
+            if d {
+                e.timed += 1, e.ms += d
+                e.best := e.best ? Min(e.best, d) : d
+            }
             for r in rd.rewards {
                 type := this.items.Has(r.id) ? this.items[r.id].type : "other"
                 if IsCurrency(type)
                     e.%type% += r.count
                 else if (r.rarity = "legendary" || r.rarity = "mythic")
                     e.rare += r.count
+                if (d && type = "gold")
+                    e.tgold += r.count
             }
         }
         out := ""
         for title in order {
             e := t[title]
-            out .= title "`t" e.rounds "`t" e.gold "`t" e.exp "`t" e.gems "`t" e.rare "`t" e.bpxp "`n"
+            out .= title "`t" e.rounds "`t" e.gold "`t" e.exp "`t" e.gems "`t" e.rare "`t" e.bpxp
+                . "`t" e.timed "`t" e.ms "`t" e.best "`t" e.tgold "`n"
         }
         return RTrim(out, "`n")
     }
@@ -1600,6 +1743,153 @@ class Nexus {
 
     OpenFile(f) {
         try Run('"' f '"')
+    }
+
+    ; history.csv for the History page, oldest first (the last 10,000 rows):
+    ; time <tab> result <tab> item <tab> type <tab> rarity <tab> count
+    HistoryRows() {
+        this.LogPending()
+        f := this.rwDir "\history.csv"
+        if !FileExist(f)
+            return ""
+        out := ""
+        for row in CsvRead(f, 10000) {
+            if (row.Length < 6 || row[1] = "Time" || !IsInteger(row[6]))
+                continue
+            Loop 5
+                row[A_Index] := RegExReplace(row[A_Index], "[\t\r\n]", " ")
+            out .= row[1] "`t" row[2] "`t" row[3] "`t" row[4] "`t" row[5] "`t" Integer(row[6]) "`n"
+        }
+        return RTrim(out, "`n")
+    }
+
+    ; ----- Perk collection and wishlist -----
+    ; perks.ini [perks]: game perk name = times got | first time. The first
+    ; start without the file fills it from history.csv.
+    LoadPerks() {
+        this.perks := Map(), this.perks.CaseSense := false
+        f := this.rwDir "\perks.ini"
+        if FileExist(f) {
+            for p in GamePerks() {
+                v := IniRead(f, "perks", p[1], "")
+                if (RegExMatch(v, "^(\d+)\|(.*)$", &m) && m[1] > 0)
+                    this.perks[p[1]] := {count: Integer(m[1]), first: m[2]}
+            }
+            return
+        }
+        h := this.rwDir "\history.csv"
+        if FileExist(h) {
+            for row in CsvRead(h) {
+                if (row.Length < 6 || row[4] != "perk" || !IsInteger(row[6]))
+                    continue
+                name := GamePerkName(PerkName(row[3], row[5]))
+                if (name = "")
+                    continue
+                if !this.perks.Has(name)
+                    this.perks[name] := {count: 0, first: row[1]}
+                e := this.perks[name]
+                e.count += Integer(row[6])
+                if (StrCompare(row[1], e.first) < 0)
+                    e.first := row[1]
+            }
+        }
+        try {
+            DirCreate(this.rwDir)
+            IniWrite(NexusVersion, f, "meta", "made")       ; the import runs once
+            for name, e in this.perks
+                IniWrite(e.count "|" e.first, f, "perks", name)
+        }
+    }
+
+    ; A perk's name was read: count it, and alert if it's on the wishlist.
+    ; Each reward counts once (r.got), names that aren't a game perk don't count.
+    PerkGot(r) {
+        if (r.HasOwnProp("got") || !this.items.Has(r.id) || this.items[r.id].type != "perk")
+            return
+        name := GamePerkName(r.name)
+        if (name = "")
+            return
+        r.got := true
+        isNew := !this.perks.Has(name)
+        if isNew
+            this.perks[name] := {count: 0, first: FormatTime(, "yyyy-MM-dd HH:mm:ss")}
+        e := this.perks[name]
+        e.count += r.count
+        try IniWrite(e.count "|" e.first, this.rwDir "\perks.ini", "perks", name)
+        if this.wishlist.Has(name) {
+            if this.wishAlert
+                this.Cue("wish", true)
+            this.ovNote := "Wishlist drop  ·  " name, this.ovNoteUntil := A_TickCount + 8000
+            try this.wnd.toast("Wishlist drop · " name)
+        } else if isNew {
+            this.ovNote := "New perk  ·  " name, this.ovNoteUntil := A_TickCount + 6000
+        }
+        try this.wnd.onPerks()
+    }
+
+    ; Every game perk for the Perks page: name <tab> rarity <tab> times got <tab> first time <tab> wishlisted
+    PerkList() {
+        out := ""
+        for p in GamePerks() {
+            e := this.perks.Has(p[1]) ? this.perks[p[1]] : {count: 0, first: ""}
+            out .= p[1] "`t" p[2] "`t" e.count "`t" e.first "`t" (this.wishlist.Has(p[1]) ? 1 : 0) "`n"
+        }
+        return RTrim(out, "`n")
+    }
+
+    ; Puts a perk on the wishlist (on = 1) or takes it off. 1 = done, 0 = not a game perk.
+    SetWish(name, on) {
+        if ((name := GamePerkName(name)) = "")
+            return 0
+        if on
+            this.wishlist[name] := 1
+        else if this.wishlist.Has(name)
+            this.wishlist.Delete(name)
+        names := []
+        for n in this.wishlist
+            names.Push(n)
+        IniWrite(JoinList(names), this.ini, "Nexus", "wishlist")
+        return 1
+    }
+
+    ; ----- Battle pass -----
+    ; Adds Battle Pass XP read from a round; a full tier moves to the next one
+    ; (the XP for a tier is assumed to stay the same until you type a new one).
+    BpAdd(n) {
+        if (this.bpMax <= 0 || n <= 0)
+            return
+        this.bpXp += n, ups := 0
+        while (this.bpXp >= this.bpMax && ups < 100)
+            this.bpXp -= this.bpMax, this.bpTier += 1, ups += 1
+        IniWrite(this.bpTier, this.ini, "Nexus", "bpTier")
+        IniWrite(this.bpXp, this.ini, "Nexus", "bpXp")
+        if ups
+            this.ovNote := "Battle pass  ·  tier " this.bpTier, this.ovNoteUntil := A_TickCount + 6000
+    }
+
+    ; From the game's battle pass screen: tier and "current / max" XP. 1 = saved, 0 = not valid.
+    BpSet(tier, xp, need) {
+        tier := Trim(tier), xp := Trim(xp), need := Trim(need)
+        if !(IsInteger(tier) && IsInteger(xp) && IsInteger(need))
+            return 0
+        tier := Integer(tier), xp := Integer(xp), need := Integer(need)
+        if (tier < 0 || tier > 9999 || need < 1 || need > 100000000 || xp < 0 || xp >= need)
+            return 0
+        this.bpTier := tier, this.bpXp := xp, this.bpMax := need
+        IniWrite(tier, this.ini, "Nexus", "bpTier")
+        IniWrite(xp, this.ini, "Nexus", "bpXp")
+        IniWrite(need, this.ini, "Nexus", "bpMax")
+        return 1
+    }
+
+    ; tier <tab> xp <tab> max (0 = not set) <tab> Battle Pass XP this session <tab> rounds this session
+    BpInfo() {
+        got := 0
+        for rd in this.roundLog
+            for r in rd.rewards
+                if (this.items.Has(r.id) && this.items[r.id].type = "bpxp")
+                    got += r.count
+        return this.bpTier "`t" this.bpXp "`t" this.bpMax "`t" got "`t" this.roundLog.Length
     }
 
     ; Learned items for the Missions page: id <tab> name <tab> type <tab> icon
@@ -1757,8 +2047,9 @@ class Nexus {
         || this.chordHeld.Count > 0 || this.capturing || this.rwBusy || this.busy || this.showing
 
     ; The update alert. It never takes focus from the game, even when clicked.
-    AskUpdate(ver, st) {
-        this.upVer := ver, this.upStamp := st
+    ; src = file (this file was saved with a new version) or github (downloaded)
+    AskUpdate(ver, st, src := "file") {
+        this.upVer := ver, this.upStamp := st, this.upSrc := src
         this.upGen += 1
         s := A_ScreenDPI / 96
         P(n) => Round(n * s)
@@ -1771,7 +2062,8 @@ class Nexus {
         g.SetFont("s11 bold cF2F0FF", "Segoe UI")
         g.Add("Text", "x" P(18) " y" P(31) " w" P(364), "New update would you like to download now?")
         g.SetFont("s8 norm cA09CB8", "Segoe UI")
-        g.Add("Text", "x" P(18) " y" P(57) " w" P(364), "v" NexusVersion "  →  v" ver "   ·   your settings and session carry over")
+        g.Add("Text", "x" P(18) " y" P(57) " w" P(364), "v" NexusVersion "  →  v" ver (src = "github" ? "  from GitHub" : "")
+            . "   ·   your settings and session carry over")
         rgb := Integer("0x" this.accent)
         light := (((rgb >> 16) & 255) * 0.3 + ((rgb >> 8) & 255) * 0.59 + (rgb & 255) * 0.11) > 165
         Btn(x, w, label, bg, fg, answer) {
@@ -1821,10 +2113,14 @@ class Nexus {
         try g.Destroy()
         if (answer = "yes") {
             this.ovNote := "Updating to v" this.upVer, this.ovNoteUntil := A_TickCount + 8000
-            this.ApplyUpdate()
+            if (this.upSrc = "github")
+                this.GhInstall()
+            else
+                this.ApplyUpdate()
         } else if (answer = "no") {
             this.upSkip := this.upVer            ; don't ask again for this version
-            this.selfStamp := this.upStamp
+            if (this.upSrc = "file")
+                this.selfStamp := this.upStamp
         } else {
             this.upSnooze := A_TickCount + 30 * 60000
         }
@@ -1848,16 +2144,125 @@ class Nexus {
 
     Restart() => Reload()
 
+    ; ----- Updates from GitHub -----
+    ; 20 s after start, then every 6 hours (and when you click Check now):
+    ; asks GitHub for NexusRepo's newest release. A newer version is
+    ; downloaded to the temp folder, must be a Nexus file of that version
+    ; without errors, and is then offered with the update alert.
+    GhAuto() {
+        SetTimer(ObjBindMethod(this, "GhAuto"), -6 * 3600000)
+        if this.ghUpdate
+            this.GhCheck(false)
+    }
+
+    ; 1 = started, 0 = already checking (or a compiled copy, which can't update itself)
+    GhCheck(manual := false) {
+        if (A_IsCompiled || this.gh.busy)
+            return 0
+        this.gh.busy := true, this.gh.manual := manual
+        this.GhState("Checking GitHub...")
+        NexusHttp("https://api.github.com/repos/" NexusRepo "/releases/latest", "", ObjBindMethod(this, "GhRelease"))
+        return 1
+    }
+
+    GhRelease(status, body) {
+        if (status != 200) {
+            this.GhDone((status = 404) ? "No release on GitHub yet" : "Couldn't reach GitHub" (status ? " (" status ")" : ""))
+            return
+        }
+        if !RegExMatch(body, '"tag_name"\s*:\s*"([A-Za-z0-9._\-]+)"', &m) {
+            this.GhDone("GitHub's answer has no usable release")
+            return
+        }
+        tag := m[1], ver := RegExReplace(tag, "^[vV]")
+        if !RegExMatch(ver, "^\d+(\.\d+){0,3}$") {
+            this.GhDone("The newest release (" tag ") has no version number")
+            return
+        }
+        newer := false
+        try newer := VerCompare(ver, NexusVersion) > 0
+        if !newer {
+            this.GhDone("Up to date  ·  v" NexusVersion " is the newest")
+            return
+        }
+        if (!this.gh.manual && (ver = this.upSkip || A_TickCount < this.upSnooze || this.upGui)) {
+            this.GhDone("v" ver " is on GitHub (Check now to get it)")
+            return
+        }
+        dir := A_Temp "\Nexus Update"
+        try DirCreate(dir)
+        file := dir "\AOTR ODM Macro v" ver ".ahk"
+        try FileDelete(file)
+        this.gh.ver := ver, this.gh.tag := tag, this.gh.file := file
+        this.GhState("Downloading v" ver "...")
+        NexusHttp("https://raw.githubusercontent.com/" NexusRepo "/" tag "/AOTR%20ODM%20Macro.ahk", file, ObjBindMethod(this, "GhFile"))
+    }
+
+    GhFile(status, *) {
+        f := this.gh.file, ver := this.gh.ver
+        if (status != 200 || !FileExist(f)) {
+            this.GhDone("Download of v" ver " failed" (status ? " (" status ")" : ""))
+            return
+        }
+        txt := ""
+        try txt := FileRead(f, "UTF-8")
+        if (StrLen(txt) < 50000 || FileVersion(f) != ver || !InStr(txt, "`nclass Nexus {")) {
+            this.GhDone("The download isn't a Nexus v" ver " file, not offered")
+            return
+        }
+        if (ValidateScript(f) != "") {
+            this.GhDone("v" ver " from GitHub has an error, not offered")
+            return
+        }
+        if this.upGui {                           ; another update alert is open
+            this.GhDone("v" ver " is ready (answer the open update alert first)")
+            return
+        }
+        this.GhDone("v" ver " is ready to install")
+        this.AskUpdate(ver, "", "github")
+    }
+
+    ; Yes on a GitHub update: the current file goes to "Nexus Backups", the
+    ; download takes its place, and Nexus restarts into it.
+    GhInstall() {
+        f := this.gh.file
+        if (!FileExist(f) || FileVersion(f) != this.upVer) {
+            this.ovNote := "Update file is gone  ·  check again", this.ovNoteUntil := A_TickCount + 6000
+            return
+        }
+        SplitPath(this.selfPath, , , , &stem)
+        try {
+            DirCreate(A_ScriptDir "\Nexus Backups")
+            FileCopy(this.selfPath, A_ScriptDir "\Nexus Backups\" stem " v" NexusVersion ".ahk", true)
+            FileCopy(f, this.selfPath, true)
+        } catch as err {
+            this.ovNote := "Couldn't install the update: " err.Message, this.ovNoteUntil := A_TickCount + 8000
+            return
+        }
+        this.selfStamp := FileStamp(this.selfPath)   ; not offered again as a file update
+        this.ApplyUpdate()
+    }
+
+    GhState(msg) {
+        this.gh.state := msg
+        try this.wnd.onGh(msg, this.gh.manual ? 1 : 0)
+    }
+
+    GhDone(msg) {
+        this.gh.busy := false
+        this.GhState(msg)
+    }
+
     ; Line 1: state. Then session totals (id <tab> rarity <tab> count <tab> name),
-    ; then the round log: "R" lines (time, title), each followed by its "W" rewards.
-    ; (Older copies of Nexus skip the R / W lines.)
+    ; then the round log: "R" lines (time, title, tick, round ms), each followed
+    ; by its "W" rewards. (Older copies of Nexus skip the R / W lines.)
     SaveResume() {
         this.LogPending()
         s := A_TickCount "|" (this.macroOn ? 1 : 0) "|" (this.visible ? 1 : 0) "|" this.rounds "|" this.sessionStart "|" (this.chatting ? 1 : 0) "|" this.trackStart
         for key, e in this.session
             s .= "`n" e.id "`t" e.rarity "`t" e.count "`t" e.name
         for rd in this.roundLog {
-            s .= "`nR`t" rd.time "`t" rd.title
+            s .= "`nR`t" rd.time "`t" rd.title "`t" (rd.HasOwnProp("tick") ? rd.tick : 0) "`t" (rd.HasOwnProp("dur") ? rd.dur : 0)
             for r in rd.rewards
                 s .= "`nW`t" r.id "`t" r.rarity "`t" r.count "`t" (r.HasOwnProp("name") ? r.name : "")
         }
@@ -1889,7 +2294,10 @@ class Nexus {
         Loop lines.Length - 1 {
             p := StrSplit(lines[A_Index + 1], "`t")
             if (p.Length >= 3 && p[1] == "R") {
-                rd := {time: p[2], title: p[3], rewards: [], logged: true}   ; saved before the reload
+                ; logged: it was saved before the reload
+                rd := {time: p[2], title: p[3], rewards: [], logged: true
+                    , tick: (p.Length >= 4 && IsInteger(p[4])) ? Integer(p[4]) : 0
+                    , dur: (p.Length >= 5 && IsInteger(p[5])) ? Integer(p[5]) : 0}
                 this.roundLog.Push(rd)
                 continue
             }
@@ -2017,6 +2425,73 @@ class Nexus {
     }
 }
 
+; Downloads a URL without blocking Nexus: the request runs in the background
+; and is looked at every 200 ms (given up after 30 s). Then done(status, text)
+; runs: status 0 = failed. With saveTo, the bytes go to that file (text "").
+class NexusHttp {
+    __New(url, saveTo, done) {
+        this.saveTo := saveTo, this.done := done, this.start := A_TickCount
+        this.fn := ObjBindMethod(this, "Poll")
+        try {
+            this.req := ComObject("WinHttp.WinHttpRequest.5.1")
+            this.req.Open("GET", url, true)
+            this.req.SetRequestHeader("User-Agent", "Nexus-macro")
+            if InStr(url, "//api.github.com/")
+                this.req.SetRequestHeader("Accept", "application/vnd.github+json")
+            this.req.Send()
+        } catch {
+            this.req := 0, this.fn := 0
+            SetTimer(() => done(0, ""), -1)
+            return
+        }
+        SetTimer(this.fn, 200)
+    }
+
+    Poll() {
+        fin := false
+        try fin := this.req.WaitForResponse(0)
+        catch {
+            this.Finish(0, "")
+            return
+        }
+        if !fin {
+            if (A_TickCount - this.start > 30000) {
+                try this.req.Abort()
+                this.Finish(0, "")
+            }
+            return
+        }
+        status := 0, body := ""
+        try status := this.req.Status
+        if (status = 200) {
+            if (this.saveTo != "") {
+                try {
+                    st := ComObject("ADODB.Stream")
+                    st.Type := 1                       ; binary: the file's exact bytes
+                    st.Open()
+                    st.Write(this.req.ResponseBody)
+                    st.SaveToFile(this.saveTo, 2)      ; 2 = overwrite
+                    st.Close()
+                } catch {
+                    status := 0
+                }
+            } else {
+                try body := this.req.ResponseText
+                catch
+                    status := 0
+            }
+        }
+        this.Finish(status, body)
+    }
+
+    Finish(status, body) {
+        SetTimer(this.fn, 0)
+        this.fn := 0, this.req := 0            ; ends the self-reference so it can be freed
+        done := this.done
+        done(status, body)
+    }
+}
+
 ; Methods the page's JavaScript can call, as ahk.Name(...)
 class NexusBridge {
     __New(app) {
@@ -2062,6 +2537,16 @@ class NexusBridge {
     PreviewMission() => SetTimer(ObjBindMethod(this.app, "PreviewMission"), -1)
     Version() => NexusVersion
     SessionStart() => String(this.app.sessionStart)
+    ProfileCode(name) => this.app.ProfileCode(String(name))
+    ProfileImport(code) => this.app.ProfileImport(String(code))
+    PerkList() => this.app.PerkList()
+    SetWish(name, on) => this.app.SetWish(String(name), on = 1)
+    HistoryRows() => this.app.HistoryRows()
+    BpInfo() => this.app.BpInfo()
+    BpSet(tier, xp, need) => this.app.BpSet(String(tier), String(xp), String(need))
+    GhCheck() => this.app.GhCheck(true)
+    GhState() => this.app.gh.state
+    Repo() => NexusRepo
 }
 
 NumOr(v, def) => IsNumber(v) ? Integer(v) : def
@@ -2150,6 +2635,161 @@ CsvRow(fields) {
         s .= (A_Index = 1 ? "" : ",") v
     }
     return s "`r`n"
+}
+
+; The fields of a CSV file, row by row (only the last maxRows rows if maxRows
+; is set). Undoes CsvRow: quotes, "" inside quotes, the ' before = + - @.
+CsvRead(path, maxRows := 0) {
+    txt := ""
+    try txt := FileRead(path, "UTF-8")
+    rows := StrSplit(RTrim(txt, "`r`n"), "`n", "`r")
+    first := (maxRows && rows.Length > maxRows) ? rows.Length - maxRows + 1 : 1
+    out := []
+    Loop rows.Length - first + 1 {
+        ln := rows[first + A_Index - 1]
+        if (ln != "")
+            out.Push(CsvFields(ln))
+    }
+    return out
+}
+
+CsvFields(ln) {
+    out := []
+    if !InStr(ln, '"') {                   ; most rows: nothing quoted
+        for v in StrSplit(ln, ",")
+            out.Push(CsvPlain(v))
+        return out
+    }
+    f := "", q := false, i := 1, n := StrLen(ln)
+    while (i <= n) {
+        c := SubStr(ln, i, 1)
+        if q {
+            if (c = '"') {
+                if (SubStr(ln, i + 1, 1) = '"')
+                    f .= '"', i += 1
+                else
+                    q := false
+            } else {
+                f .= c
+            }
+        } else if (c = '"') {
+            q := true
+        } else if (c = ",") {
+            out.Push(CsvPlain(f)), f := ""
+        } else {
+            f .= c
+        }
+        i += 1
+    }
+    out.Push(CsvPlain(f))
+    return out
+}
+
+CsvPlain(v) => RegExMatch(v, "^'[=+\-@]") ? SubStr(v, 2) : v
+
+; ----- Profile share codes -----
+; The settings a profile (and its share code) holds
+ProfileKeys() => ["hookKey", "hookSide", "hookMode", "switchKey", "remaps", "chords", "hookLeftKey", "hookRightKey"]
+
+; A key name AutoHotkey knows ("q", "Space", "XButton2"), short, without the
+; characters remap / chord lists use to separate keys
+ValidKeyName(k) => (k != "" && StrLen(k) <= 20 && !RegExMatch(k, "[\s|>+]") && (GetKeyVK(k) || GetKeySC(k))) ? true : false
+
+; A game key for the hook (lowercase if it's one letter), or def if k can't be one
+HookGameKey(k, def) {
+    k := Trim(k)
+    if (StrLen(k) = 1)
+        k := StrLower(k)
+    return (ValidKeyName(k) && k != "F12" && k != "Escape") ? k : def
+}
+
+; Keeps the well-formed entries of a shared "from>k1+k2|..." list: real key
+; names, at most maxN entries with maxKeys game keys each. (Loading the
+; profile checks them again against the keys Nexus already uses.)
+CleanBindList(s, maxN, maxKeys) {
+    out := []
+    for part in StrSplit(s, "|") {
+        p := StrSplit(part, ">")
+        if (p.Length != 2 || out.Length >= maxN || !ValidKeyName(Trim(p[1])))
+            continue
+        keys := []
+        for k in StrSplit(p[2], "+") {
+            k := Trim(k)
+            if (ValidKeyName(k) && keys.Length < maxKeys)
+                keys.Push(k)
+        }
+        if keys.Length
+            out.Push(Trim(p[1]) ">" JoinList(keys, "+"))
+    }
+    return JoinList(out)
+}
+
+; A share code's profile as a Map (name + ProfileKeys), every value checked,
+; or 0 if the code isn't a Nexus share code
+ParseShareCode(code) {
+    code := RegExReplace(code, "\s")
+    if !RegExMatch(code, "i)^NEXUS1-([A-Za-z0-9_\-]{8,3000})$", &m)
+        return 0
+    txt := B64UrlDecode(m[1])
+    if (txt = "")
+        return 0
+    p := Map(), p.CaseSense := false
+    for ln in StrSplit(txt, "`n", "`r")
+        if (i := InStr(ln, "="))
+            p[SubStr(ln, 1, i - 1)] := SubStr(ln, i + 1)
+    Get(k) => p.Has(k) ? Trim(p[k]) : ""
+    if !ValidKeyName(Get("hookKey"))
+        return 0
+    out := Map(), out.CaseSense := false
+    out["name"] := (n := CleanName(Get("name"))) != "" ? n : "Shared"
+    out["hookKey"] := Get("hookKey")
+    side := StrLower(Get("hookSide"))
+    out["hookSide"] := (side = "left" || side = "right") ? side : "both"
+    out["hookMode"] := (Get("hookMode") = "toggle") ? "toggle" : "hold"
+    out["switchKey"] := ValidKeyName(Get("switchKey")) ? Get("switchKey") : ""
+    out["remaps"] := CleanBindList(Get("remaps"), 8, 1)
+    out["chords"] := CleanBindList(Get("chords"), 6, 4)
+    out["hookLeftKey"] := HookGameKey(Get("hookLeftKey"), "q")
+    out["hookRightKey"] := HookGameKey(Get("hookRightKey"), "e")
+    if (out["hookLeftKey"] = out["hookRightKey"])
+        out["hookLeftKey"] := "q", out["hookRightKey"] := "e"
+    return out
+}
+
+; Text as URL-safe base64 of its UTF-8 bytes (A-Z a-z 0-9 - _, no padding)
+B64Url(s) {
+    size := StrPut(s, "UTF-8") - 1
+    if (size <= 0)
+        return ""
+    buf := Buffer(size + 1)
+    StrPut(s, buf, "UTF-8")
+    n := 0
+    DllCall("crypt32\CryptBinaryToStringW", "Ptr", buf, "UInt", size, "UInt", 0x40000001, "Ptr", 0, "UInt*", &n)
+    out := Buffer(n * 2)
+    DllCall("crypt32\CryptBinaryToStringW", "Ptr", buf, "UInt", size, "UInt", 0x40000001, "Ptr", out, "UInt*", &n)
+    return RTrim(StrReplace(StrReplace(StrGet(out, "UTF-16"), "+", "-"), "/", "_"), "=")
+}
+
+; Back from B64Url: the text, or "" if t isn't valid base64
+B64UrlDecode(t) {
+    t := StrReplace(StrReplace(t, "-", "+"), "_", "/")
+    while Mod(StrLen(t), 4)
+        t .= "="
+    n := 0
+    if (!DllCall("crypt32\CryptStringToBinaryW", "Str", t, "UInt", 0, "UInt", 1, "Ptr", 0, "UInt*", &n, "Ptr", 0, "Ptr", 0) || !n)
+        return ""
+    buf := Buffer(n)
+    if !DllCall("crypt32\CryptStringToBinaryW", "Str", t, "UInt", 0, "UInt", 1, "Ptr", buf, "UInt*", &n, "Ptr", 0, "Ptr", 0)
+        return ""
+    return StrGet(buf, n, "UTF-8")
+}
+
+; True if arr has v (any letter case)
+ListHas(arr, v) {
+    for x in arr
+        if (x = v)
+            return true
+    return false
 }
 
 ; Writes a short, soft tone (one or more notes) as a 16-bit mono WAV file
@@ -2632,6 +3272,15 @@ TooltipName(words, base) {
 ; Returns the OCR text unchanged when nothing matches clearly.
 PerkName(ocr, rarity := "") => (m := NameMatch(ocr, GamePerks(), rarity)) ? m[1] : ocr
 
+; The game's spelling of a perk name ("mighty" -> "Mighty"), or "" if it isn't one
+GamePerkName(n) {
+    n := Trim(n)
+    for p in GamePerks()
+        if (p[1] = n)
+            return p[1]
+    return ""
+}
+
 ; Finds which [name, group] entry of list an OCR'd name is, or 0.
 ; Compares letters only, against the whole name and against its start (for
 ; cut-off text); allows one wrong letter per 6. Entries whose group is
@@ -3000,6 +3649,24 @@ input[type=range]::-ms-tooltip{display:none}
 .rsel.csel{width:140px}
 .echip .er{font-size:11px;font-weight:600;margin-left:8px;vertical-align:middle}
 #titleList{margin-top:6px}
+.bpbar{height:8px;border-radius:4px;margin:4px 0 2px;overflow:hidden}
+.bpbar div{height:8px;border-radius:4px;width:0;transition:width .5s}
+.bpin{width:64px;margin-left:8px;padding:0 8px}
+.seg .popt{position:relative;width:64px;height:32px;line-height:32px;text-align:center;font-weight:600;font-size:12.5px;transition:color .3s}
+.pchips{margin-top:10px}
+.pchip{display:inline-block;margin:0 6px 7px 0;padding:0 11px;height:28px;line-height:26px;border-radius:14px;font-weight:600;font-size:12px;border:1px solid transparent;transition:opacity .2s,background-color .2s,border-color .2s}
+.pchip:hover{opacity:.85}
+.pchip .pc{margin-left:6px;font-size:11px;opacity:.8}
+.hfilt{display:flex;align-items:center}
+.hfilt .rsel{width:160px;margin-right:10px}
+.hfilt .txtin{flex:1;width:auto}
+.htab{margin-top:8px;font-size:12px}
+.hrow{display:flex;padding:6px 0}
+.hrow span{width:72px;text-align:right;white-space:nowrap;overflow:hidden}
+.hrow span.hd{width:96px;text-align:left}
+.hrow span.hr{width:128px;text-align:left;padding-left:8px;text-overflow:ellipsis}
+.hrow span.hg{flex:1;width:auto;text-align:left;padding:0 8px;text-overflow:ellipsis}
+.hhead{font-size:10px;letter-spacing:1px;font-weight:700;text-transform:uppercase}
 .noanim *{transition:none!important;animation:none!important}
     )"
 }
@@ -3023,6 +3690,8 @@ NexusBody() {
 <div class='nav' data-page='remap'><i class='ico'>&#xE765;</i>Key Remap</div>
 <div class='nav' data-page='profiles'><i class='ico'>&#xE716;</i>Profiles</div>
 <div class='nav' data-page='missions'><i class='ico'>&#xE7C1;</i>Missions</div>
+<div class='nav' data-page='perks'><i class='ico'>&#xE734;</i>Perks</div>
+<div class='nav' data-page='history'><i class='ico'>&#xE81C;</i>History</div>
 <div class='nav' data-page='settings'><i class='ico'>&#xE713;</i>Settings</div>
 </div>
 <div class='sidefoot'>
@@ -3047,8 +3716,13 @@ NexusBody() {
 </div>
 <div class='card'>
 <div class='title'>By result</div>
-<div class='desc'>This session's rounds grouped by the title on the reward screen, with the average gold, EXP, gems and battle pass XP per round. Per-hour rates show above once the session is 5 minutes old.</div>
+<div class='desc'>This session's rounds grouped by the title on the reward screen, with the average gold, EXP, gems and battle pass XP per round, and round times (from one reward screen to the next) with gold per hour. Per-hour rates show above once the session is 5 minutes old.</div>
 <div id='titleList'></div>
+</div>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Battle pass</div><div class='desc' id='bpDesc'>Not set up yet</div></div><span class='kbd' id='bpTierLbl'>Not set</span></div>
+<div class='bpbar'><div id='bpFill'></div></div>
+<div class='row' style='padding-bottom:0'><div class='grow desc'>Copy these from the battle pass screen in game: your tier and the two XP numbers (current / max). Nexus then adds the Battle Pass XP it reads after each round.</div><input type='text' class='txtin bpin' id='bpTier' maxlength='4' placeholder='Tier'><input type='text' class='txtin bpin' id='bpXp' maxlength='9' placeholder='XP'><input type='text' class='txtin bpin' id='bpMax' maxlength='9' placeholder='Max'><div class='btn ghost sm bpset'>Set</div></div>
 </div>
 <div class='card'>
 <div class='title'>Hotkeys</div>
@@ -3065,12 +3739,13 @@ NexusBody() {
 <div class='btn macrobtn'><i class='ico mico'>&#xE768;</i><span class='mtxt'>Start Macro</span></div>
 </div>
 <div class='tiles' id='hookTiles'>
-<div class='tile htile' data-hook='left'><div class='hkeys'><span class='kbd big'>Q</span></div><div class='nm'>Left Hook</div><div class='desc'>Fires only the left hook</div><span class='check ico'>&#xE73E;</span></div>
-<div class='tile htile' data-hook='right'><div class='hkeys'><span class='kbd big'>E</span></div><div class='nm'>Right Hook</div><div class='desc'>Fires only the right hook</div><span class='check ico'>&#xE73E;</span></div>
-<div class='tile htile' data-hook='both'><div class='hkeys'><span class='kbd big'>Q</span><span class='kbd big'>E</span></div><div class='nm'>Double Hook</div><div class='desc'>Fires both hooks together</div><span class='check ico'>&#xE73E;</span></div>
+<div class='tile htile' data-hook='left'><div class='hkeys'><span class='kbd big' id='tkL'>Q</span></div><div class='nm'>Left Hook</div><div class='desc'>Fires only the left hook</div><span class='check ico'>&#xE73E;</span></div>
+<div class='tile htile' data-hook='right'><div class='hkeys'><span class='kbd big' id='tkR'>E</span></div><div class='nm'>Right Hook</div><div class='desc'>Fires only the right hook</div><span class='check ico'>&#xE73E;</span></div>
+<div class='tile htile' data-hook='both'><div class='hkeys'><span class='kbd big' id='tkBL'>Q</span><span class='kbd big' id='tkBR'>E</span></div><div class='nm'>Double Hook</div><div class='desc'>Fires both hooks together</div><span class='check ico'>&#xE73E;</span></div>
 </div>
 <div class='card'>
 <div class='row'><div class='grow'><div class='title'>Hook key</div><div class='desc'>Click Change, then press a key, right click, or a middle / side mouse button. Esc cancels.</div></div><span class='kbd' id='hookKeyLbl'>F</span><div class='btn ghost bindbtn' data-bind='hook'>Change</div></div>
+<div class='row'><div class='grow'><div class='title'>Game hook keys</div><div class='desc'>The keys the game uses for the left and right hook (AOTR default Q and E). Change them if you rebound the hooks in game.</div></div><span class='kbd' id='hlLbl'>Q</span><div class='btn ghost bindbtn' data-bind='hl'>Left</div><span class='kbd' id='hrLbl' style='margin-left:14px'>E</span><div class='btn ghost bindbtn' data-bind='hr'>Right</div></div>
 <div class='row'><div class='grow'><div class='title'>Mode</div><div class='desc' id='modeDesc'>Hooks stay out while you hold the key</div></div><div class='seg' id='modeSeg'><div class='glider' id='mglider'></div><div class='mopt active' data-mode='hold'>Hold</div><div class='mopt' data-mode='toggle'>Toggle</div></div></div>
 <div class='row'><div class='grow'><div class='title'>Quick switch key</div><div class='desc'>Cycles Left, Right, Double. Backspace removes the key.</div></div><span class='kbd' id='switchKeyLbl'>None</span><div class='btn ghost bindbtn' data-bind='switch'>Change</div></div>
 </div>
@@ -3087,7 +3762,10 @@ NexusBody() {
 <div class='page' id='page-profiles'>
 <div class='pagehead'><h2>Profiles</h2><div class='chip'><span id='profActive'>No profile loaded</span></div></div>
 <div class='card'>
-<div class='row' style='padding-top:0;padding-bottom:0'><div class='grow'><div class='title'>Save current setup</div><div class='desc'>Hook key, hook type, mode, quick switch key, remaps and chords</div></div><input type='text' class='txtin' id='profName' maxlength='20' placeholder='Profile name'><div class='btn profnew' style='margin-left:10px'>Save</div></div>
+<div class='row' style='padding-top:0;padding-bottom:0'><div class='grow'><div class='title'>Save current setup</div><div class='desc'>Hook key, hook type, mode, quick switch key, game hook keys, remaps and chords</div></div><input type='text' class='txtin' id='profName' maxlength='20' placeholder='Profile name'><div class='btn profnew' style='margin-left:10px'>Save</div></div>
+</div>
+<div class='card'>
+<div class='row' style='padding-top:0;padding-bottom:0'><div class='grow'><div class='title'>Import a share code</div><div class='desc'>Paste a friend's code here (Ctrl+V), or leave it empty to use your clipboard. It's added as a profile; Load uses it. Code on a profile copies its share code.</div></div><input type='text' class='txtin' id='shareIn' placeholder='NEXUS1-...'><div class='btn shareimp' style='margin-left:10px'>Import</div></div>
 </div>
 <div class='card'><div id='profList'></div></div>
 </div>
@@ -3114,6 +3792,17 @@ NexusBody() {
 <div class='desc'>Nexus learns each item by its icon the first time it shows up. Name new items and pick a type so they get the right color.</div>
 <div id='itemList'></div>
 </div>
+</div>
+<div class='page' id='page-perks'>
+<div class='pagehead'><h2>Perks</h2><div class='chip'><span id='perkCount'>0 / 0 collected</span></div><div class='seg sm' id='perkSeg'><div class='glider' id='pglider'></div><div class='popt active' data-f='all'>All</div><div class='popt' data-f='miss'>Missing</div><div class='popt' data-f='wish'>Wishlist</div></div></div>
+<div class='card'><div class='row' style='padding:0'><div class='grow'><div class='title'>Wishlist alert</div><div class='desc'>Click a perk to put it on your wishlist (&#9733;) or take it off. When one drops, Nexus plays a sound and shows it on the status overlay as soon as its name is read on the reward screen.</div></div><div class='toggle' data-key='wishAlert'><div class='knob'></div></div></div></div>
+<div id='perkGroups'></div>
+</div>
+<div class='page' id='page-history'>
+<div class='pagehead'><h2>History</h2><div class='btn ghost sm histload'>Refresh</div><div class='btn ghost sm openhist'>Open CSV</div></div>
+<div class='card'><div class='hfilt'><select class='rsel hsel' id='hDay'></select><select class='rsel hsel' id='hRes'></select><input type='text' class='txtin' id='hItem' maxlength='30' placeholder='Item name contains...'></div><div class='desc' id='hNote' style='margin-top:8px'></div></div>
+<div class='card'><div class='title'>Daily totals</div><div class='htab' id='hDays'></div></div>
+<div class='card'><div class='title' id='hRowsTitle'>Rows</div><div class='htab' id='hRows'></div></div>
 </div>
 <div class='page' id='page-settings'>
 <div class='pagehead'><h2>Settings</h2>
@@ -3150,6 +3839,8 @@ NexusBody() {
 <div class='row'><div class='grow'><div class='title'>Smooth animations</div><div class='desc'>Page slides, hover effects and fades</div></div><div class='toggle' data-key='anim'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Show / hide key</div><div class='desc'>Click Change, then press a key. Esc cancels.</div></div><span class='kbd' id='bindKey'>RShift</span><div class='btn ghost bindbtn' data-bind='toggle'>Change</div></div>
 <div class='row'><div class='grow'><div class='title'>Update alerts</div><div class='desc'>When this Nexus file gets a new version, asks if you want it now. Yes restarts Nexus in a second and keeps your settings and session.</div></div><div class='toggle' data-key='autoUpdate'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>GitHub updates</div><div class='desc'>Looks for a newer release on github.com/<span id='ghRepo'>?</span> at start and every 6 hours, and asks before installing it. The old file is kept in the Nexus Backups folder.</div></div><div class='toggle' data-key='ghUpdate'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Check for updates</div><div class='desc' id='ghState'>Not checked yet</div></div><div class='btn ghost ghcheck'>Check now</div></div>
 </div>
 <div class='card'>
 <div class='row'><div class='grow'><div class='title'>Reset settings</div><div class='desc'>Go back to the default theme, weather and window options</div></div><div class='btn ghost resetbtn'>Reset</div></div>
@@ -3168,15 +3859,17 @@ NexusJS1() {
     (
 window.onerror=function(m,u,l){try{toast('UI error: '+m+' (line '+l+')');}catch(x){}return true;};
 var ahk=null,S={},T=null,FX='255,255,255',RAINC='185,205,255',binding=false,toastT=0;
-var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1};
-var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1};
+var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:'q',hookRightKey:'e',ghUpdate:1,wishAlert:1};
+var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:1,hookRightKey:1,ghUpdate:1,wishAlert:1};
 var RAR=[['common','Common','#9CA3AF'],['uncommon','Uncommon','#5EC54F'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D']];
 var ITYPES=[['gold','Gold'],['gems','Gems'],['exp','EXP'],['bpxp','BP XP'],['perk','Perk'],['chest','Chest'],['artifact','Artifact'],['serum','Serum'],['other','Other']];
 var TCOL={gold:'#F5C542',gems:'#7DD3FC',exp:'#C4B5FD',bpxp:'#60A5FA'},lastItems=null;
 var TARGETS=[['q','Q · Left hook'],['e','E · Right hook'],['Space','Space · Boost'],['r','R · Reload'],['LButton','Left click · Slash'],['RButton','Right click · Hold'],['f','F · Block'],['LShift','Shift · Run'],['c','C · Slide'],['LAlt','Alt · Climb'],['b','B · Hook break'],['w','W · Swerve forward'],['a','A · Swerve left'],['s','S · Swerve back'],['d','D · Swerve right'],['1','1 · Skill 1'],['2','2 · Skill 2'],['3','3 · Skill 3'],['4','4 · Skill 4'],['5','5 · Skill 5'],['Tab','Tab · Menu']];
 var chatting=false,R=[],C=[],bindRow=-1;
 var HOOKS={left:['Left Hook','Q'],right:['Right Hook','E'],both:['Double Hook','Q + E']};
-var TOGGLES={ontop:'Always on top',anim:'Animations',robloxOnly:'Roblox only',chatPause:'Pause while chatting',overlay:'Status overlay',sounds:'Sound cues',missionTrack:'Track rewards',missionOverlay:'Mission overlay',autoHover:'Auto-read perk names',autoUpdate:'Update alerts',overlayKeys:'Held keys on overlay',rareAlert:'Rare drop sound',csvLog:'Save history'};
+var TOGGLES={ontop:'Always on top',anim:'Animations',robloxOnly:'Roblox only',chatPause:'Pause while chatting',overlay:'Status overlay',sounds:'Sound cues',missionTrack:'Track rewards',missionOverlay:'Mission overlay',autoHover:'Auto-read perk names',autoUpdate:'Update alerts',overlayKeys:'Held keys on overlay',rareAlert:'Rare drop sound',csvLog:'Save history',ghUpdate:'GitHub updates',wishAlert:'Wishlist alert'};
+var PRAR=[['common','Common','#9CA3AF'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D'],['divine','Divine','#F0ABFC']];
+var curPage='home',PF='all',HIST=[],histT=0,ghAsk=false;
 var macroOn=false,hooking=false;
 var THEMES={
 midnight:{name:'Midnight',bg:'#0c0a18',bg2:'#1a1530',accent:'#8b5cf6',accent2:'#22d3ee',text:'#eeeaff',muted:'#9893b8',on:'#ffffff',dark:1},
@@ -3196,7 +3889,7 @@ rSpeed:['speed',function(v){return v+'%';}],
 rOpacity:['opacity',function(v){return v+'%';}],
 rVolume:['volume',function(v){return v+'%';}]
 };
-var PAGES=['home','odm','remap','profiles','missions','settings'],SUBS=['theme','weather','window','macro'];
+var PAGES=['home','odm','remap','profiles','missions','perks','history','settings'],SUBS=['theme','weather','window','macro'];
 function $(id){return document.getElementById(id);}
 function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt)e.textContent=txt;return e;}
 function rgba(h,a){var n=parseInt(h.slice(1),16);return 'rgba('+((n>>16)&255)+','+((n>>8)&255)+','+(n&255)+','+a+')';}
@@ -3205,6 +3898,7 @@ function setC(n,c,on){if(!n)return;if(on)n.classList.add(c);else n.classList.rem
 function pad(n){return (n<10?'0':'')+n;}
 function keyName(k){k=String(k||'');var m={RButton:'Right click',MButton:'Middle click',LButton:'Left click'};if(m[k])return m[k];return k.length===1?k.toUpperCase():k;}
 function wName(k){for(var i=0;i<WEATHER.length;i++){if(WEATHER[i][0]===k)return WEATHER[i][1];}return '';}
+function hkeys(side){var l=keyName(S.hookLeftKey||'q'),r=keyName(S.hookRightKey||'e');return side==='left'?l:(side==='right'?r:l+' + '+r);}
 function save(k,v){S[k]=v;if(ahk){try{ahk.SaveSetting(k,String(v));}catch(x){}}}
 function toast(m){var t=$('toast');if(!t)return;t.textContent=m;setC(t,'show',true);clearTimeout(toastT);toastT=setTimeout(function(){setC(t,'show',false);},1800);}
 function themeCss(t){
@@ -3248,7 +3942,11 @@ return 'html,body{background:'+t.bg+'}'
 +'.kbd{background:'+hov+';border:1px solid '+line+';color:'+t.text+'}'
 +'.valtag{color:'+a+'}'
 +'input[type=range]::-ms-fill-lower{background:'+a+'}input[type=range]::-ms-fill-upper{background:'+track+'}'
-+'.toast{background:'+t.bg2+';border:1px solid '+line+';color:'+t.text+';box-shadow:0 10px 30px rgba(0,0,0,.35)}';
++'.toast{background:'+t.bg2+';border:1px solid '+line+';color:'+t.text+';box-shadow:0 10px 30px rgba(0,0,0,.35)}'
++'.seg .popt{color:'+t.muted+'}.seg .popt.active{color:'+t.on+'}'
++'.bpbar{background:'+track+'}.bpbar div{background:'+a+';background-image:linear-gradient(90deg,'+a+','+b+')}'
++'.pchip.miss{color:'+t.muted+';border-color:'+line+';background:'+hov+'}'
++'.hrow+.hrow{border-top:1px solid '+line+'}.hhead{color:'+t.muted+'}';
 }
 function applyTheme(name){
 if(!THEMES[name])name='midnight';
@@ -3285,6 +3983,8 @@ var navs=document.querySelectorAll('.nav'),i,idx=0,on;
 for(i=0;i<navs.length;i++){on=navs[i].getAttribute('data-page')===id;setC(navs[i],'active',on);if(on)idx=i;}
 $('ind').style.top=(idx*46+11)+'px';
 for(i=0;i<PAGES.length;i++)setC($('page-'+PAGES[i]),'show',PAGES[i]===id);
+curPage=id;
+if(id==='perks')renderPerks();else if(id==='history')loadHistory();
 }
 function showSub(id){
 var opts=document.querySelectorAll('#seg .opt'),i,idx=0,on;
@@ -3310,7 +4010,7 @@ for(var id in RANGES){setRange(id,S[RANGES[id][0]]);}
 var tg=document.querySelectorAll('.toggle');
 for(var i=0;i<tg.length;i++){setC(tg[i],'on',!!S[tg[i].getAttribute('data-key')]);}
 applyAnim();setKeyLabels(S.toggleKey);syncSegs();syncHookUI();renderRemaps();renderChords();renderProfiles();
-syncMission();renderRarity();renderItems();renderEarned();renderTitles();
+syncMission();renderRarity();renderItems();renderEarned();renderTitles();renderBp();
 }
 function lines(s){var o=[],a=String(s||'').split('\n'),i;for(i=0;i<a.length;i++){if(a[i])o.push(a[i].split('\t'));}return o;}
 function icon(src){var m;if(src){m=el('img');m.src=src;return m;}return el('span','noimg');}
@@ -3378,8 +4078,9 @@ if(rated&&f[5]==='1')c.appendChild(el('span','er',perHour(parseFloat(f[4])||0,ms
 box.appendChild(c);
 }
 }
+function mmss(ms){var s=Math.round((+ms||0)/1000),m=Math.floor(s/60);return m+':'+pad(s%60);}
 function renderTitles(){
-var box=$('titleList'),L=[],i,f,n,parts,row,info;
+var box=$('titleList'),L=[],i,f,n,parts,row,info,tm,tx;
 if(ahk){try{L=lines(ahk.TitleList());}catch(x){}}
 while(box.firstChild)box.removeChild(box.firstChild);
 if(!L.length){box.appendChild(el('div','desc empty','Nothing yet.'));return;}
@@ -3392,17 +4093,143 @@ if(+f[6])parts.push(cnum(f[6]/n)+' BP XP');
 row=el('div','row');info=el('div','grow');
 info.appendChild(el('div','title',f[0]));
 info.appendChild(el('div','desc',(parts.length?parts.join(' · ')+' per round':'No gold, EXP, gems or BP XP read')+(+f[5]?' · '+f[5]+' legendary / mythic':'')));
+tm=parseInt(f[7],10)||0;
+if(tm){
+tx='Round time · avg '+mmss(f[8]/tm)+' · best '+mmss(f[9]);
+if(+f[10]&&+f[8])tx+=' · '+cnum(f[10]*3600000/f[8])+' gold/h';
+info.appendChild(el('div','desc',tx+' ('+tm+(tm===1?' timed round)':' timed rounds)')));
+}
 row.appendChild(info);
 row.appendChild(el('span','kbd',n+(n===1?' round':' rounds')));
 box.appendChild(row);
 }
 }
-function onRewards(){renderEarned();renderItems();renderTitles();return 1;}
+function onRewards(){renderEarned();renderItems();renderTitles();renderBp();if(curPage==='perks')renderPerks();return 1;}
+function renderBp(){
+var f=[],t,x,m,got,r,avg,left,d,k;
+if(ahk){try{f=String(ahk.BpInfo()).split('\t');}catch(er){}}
+t=parseInt(f[0],10)||0;x=parseInt(f[1],10)||0;m=parseInt(f[2],10)||0;got=parseInt(f[3],10)||0;r=parseInt(f[4],10)||0;
+if(!m){$('bpTierLbl').textContent='Not set';$('bpFill').style.width='0';$('bpDesc').textContent='Type in your tier and XP below to start'+(got?' · '+cnum(got)+' BP XP read this session':'');return;}
+$('bpTierLbl').textContent='Tier '+t;
+$('bpFill').style.width=Math.min(100,Math.round(x*100/m))+'%';
+left=m-x;avg=(r&&got)?got/r:0;
+d=cnum(x)+' / '+cnum(m)+' XP · '+cnum(left)+' to tier '+(t+1);
+if(avg){k=Math.ceil(left/avg);d+=' · about '+k+(k===1?' round':' rounds')+' at '+cnum(avg)+' per round (this session)';}
+$('bpDesc').textContent=d;
+}
+function setBp(){
+var ok=0;if(ahk){try{ok=ahk.BpSet($('bpTier').value,$('bpXp').value,$('bpMax').value);}catch(er){}}
+if(ok==1){$('bpTier').value='';$('bpXp').value='';$('bpMax').value='';renderBp();toast('Battle pass set');}
+else toast('Type whole numbers: tier, XP and Max (XP below Max)');
+}
+function setPF(f){
+PF=f;var os=document.querySelectorAll('#perkSeg .popt'),i,idx=0,on;
+for(i=0;i<os.length;i++){on=os[i].getAttribute('data-f')===f;setC(os[i],'active',on);if(on)idx=i;}
+$('pglider').style.left=(3+idx*64)+'px';renderPerks();
+}
+function renderPerks(){
+var box=$('perkGroups'),L=[],i,j,g,card,tt,chips,c,f,have,tot,got=0,list,on,col,msg;
+if(ahk){try{L=lines(ahk.PerkList());}catch(er){}}
+while(box.firstChild)box.removeChild(box.firstChild);
+for(i=0;i<L.length;i++){if(+L[i][2])got++;}
+$('perkCount').textContent=got+' / '+L.length+' collected';
+for(g=0;g<PRAR.length;g++){
+list=[];have=0;tot=0;
+for(i=0;i<L.length;i++){
+f=L[i];if(f[1]!==PRAR[g][0])continue;tot++;if(+f[2])have++;
+if(PF==='miss'&&+f[2])continue;if(PF==='wish'&&f[4]!=='1')continue;list.push(f);
+}
+if(!list.length)continue;
+col=PRAR[g][2];card=el('div','card');
+tt=el('div','title',PRAR[g][1]+' · '+have+' / '+tot);tt.style.color=col;card.appendChild(tt);
+chips=el('div','pchips');
+for(j=0;j<list.length;j++){
+f=list[j];on=+f[2]>0;
+c=el('span','pchip'+(on?'':' miss'),(f[4]==='1'?String.fromCharCode(0x2605)+' ':'')+f[0]);
+c.setAttribute('data-perk',f[0]);c.setAttribute('data-wish',f[4]);
+if(on){c.style.color=col;c.style.borderColor=rgba(col,.6);c.style.backgroundColor=rgba(col,.12);c.appendChild(el('span','pc',String.fromCharCode(0x00D7)+f[2]));c.title='First got '+f[3];}
+else c.title='Not got yet';
+chips.appendChild(c);
+}
+card.appendChild(chips);box.appendChild(card);
+}
+if(!box.firstChild){
+msg=!L.length?'The perk list could not be loaded.':(PF==='wish'?'Your wishlist is empty. Click a perk under All to add it.':'You have every perk.');
+box.appendChild(el('div','card desc',msg));
+}
+}
+function toggleWish(n){
+var name=n.getAttribute('data-perk'),on=n.getAttribute('data-wish')==='1'?0:1,ok=0;
+if(ahk){try{ok=ahk.SetWish(name,on);}catch(er){}}
+if(ok==1){renderPerks();toast((on?'On your wishlist · ':'Off your wishlist · ')+name);}else toast('Could not change the wishlist');
+}
+function onPerks(){if(curPage==='perks')renderPerks();return 1;}
+function loadHistory(){
+var s='',days={},res={},i,d,ds=[],rs=[];
+if(ahk){try{s=String(ahk.HistoryRows()||'');}catch(er){}}
+HIST=lines(s);
+for(i=0;i<HIST.length;i++){
+d=HIST[i][0].slice(0,10);if(!days[d]){days[d]=1;ds.push(d);}
+if(!res[HIST[i][1]]){res[HIST[i][1]]=1;rs.push(HIST[i][1]);}
+}
+ds.sort();ds.reverse();rs.sort();
+fillSel('hDay','All days',ds);fillSel('hRes','All results',rs);
+renderHistory();
+}
+function fillSel(id,first,vals){
+var sel=$(id),cur=sel.value,i,o,has=false;
+while(sel.firstChild)sel.removeChild(sel.firstChild);
+o=el('option','',first);o.value='';sel.appendChild(o);
+for(i=0;i<vals.length;i++){o=el('option','',vals[i]);o.value=vals[i];sel.appendChild(o);if(vals[i]===cur)has=true;}
+sel.value=has?cur:'';
+}
+function hcell(row,txt,cls,color){var c=el('span',cls||'',String(txt));if(color)c.style.color=color;row.appendChild(c);return c;}
+function rarCol(r){for(var i=0;i<RAR.length;i++){if(RAR[i][0]===r)return RAR[i][2];}return '';}
+function renderHistory(){
+var day=$('hDay').value,rs=$('hRes').value,q=String($('hItem').value||'').toLowerCase(),i,f,M=[],D={},dk=[],k,e,box,row,n,shown,col,typ,cur;
+for(i=0;i<HIST.length;i++){
+f=HIST[i];
+if(day&&f[0].slice(0,10)!==day)continue;if(rs&&f[1]!==rs)continue;if(q&&f[2].toLowerCase().indexOf(q)<0)continue;
+M.push(f);
+}
+for(i=0;i<M.length;i++){
+f=M[i];k=f[0].slice(0,10);
+if(!D[k]){D[k]={r:{},n:0,gold:0,exp:0,gems:0,bpxp:0,rare:0};dk.push(k);}
+e=D[k];if(!e.r[f[0]+'|'+f[1]]){e.r[f[0]+'|'+f[1]]=1;e.n++;}
+n=parseInt(f[5],10)||0;typ=f[3];cur=(typ==='gold'||typ==='exp'||typ==='gems'||typ==='bpxp');
+if(cur)e[typ]+=n;else if(typ!=='chest'&&(f[4]==='legendary'||f[4]==='mythic'))e.rare+=n;
+}
+dk.sort();dk.reverse();
+box=$('hDays');while(box.firstChild)box.removeChild(box.firstChild);
+if(!dk.length){box.appendChild(el('div','desc empty',HIST.length?'Nothing matches these filters.':'No history yet. Rounds are saved to history.csv while Save history is on (Missions).'));}
+else{
+row=el('div','hrow hhead');hcell(row,'Day','hd');hcell(row,'Rounds');hcell(row,'Gold');hcell(row,'EXP');hcell(row,'Gems');hcell(row,'BP XP');hcell(row,'Leg / Myth');box.appendChild(row);
+for(i=0;i<dk.length;i++){
+e=D[dk[i]];row=el('div','hrow');
+hcell(row,dk[i],'hd');hcell(row,e.n);hcell(row,cnum(e.gold),'',TCOL.gold);hcell(row,cnum(e.exp),'',TCOL.exp);hcell(row,cnum(e.gems),'',TCOL.gems);hcell(row,cnum(e.bpxp),'',TCOL.bpxp);hcell(row,e.rare,'',e.rare?'#FFB020':'');
+box.appendChild(row);
+}
+}
+box=$('hRows');while(box.firstChild)box.removeChild(box.firstChild);
+shown=Math.min(M.length,150);
+$('hRowsTitle').textContent=M.length?('Rows · newest '+shown+' of '+M.length):'Rows';
+if(M.length){row=el('div','hrow hhead');hcell(row,'Time','hd');hcell(row,'Result','hr');hcell(row,'Item','hg');hcell(row,'Amount');box.appendChild(row);}
+for(i=M.length-1;i>=M.length-shown;i--){
+f=M[i];typ=f[3];col=TCOL[typ]||(typ==='chest'?'':rarCol(f[4]));
+row=el('div','hrow');hcell(row,f[0].slice(5,16),'hd');hcell(row,f[1],'hr');
+hcell(row,f[2]+(f[4]&&!TCOL[typ]&&typ!=='chest'?' · '+f[4]:''),'hg',col);
+hcell(row,TCOL[typ]?cnum(f[5]):String.fromCharCode(0x00D7)+f[5]);
+box.appendChild(row);
+}
+$('hNote').textContent=HIST.length?(HIST.length+' rows loaded from history.csv'+(HIST.length>=10000?' (the newest 10,000)':'')):'';
+}
+function onGh(msg,manual){$('ghState').textContent=String(msg);if(manual==1&&ghAsk)toast(String(msg));return 1;}
+function ghCheck(){var ok=0;if(ahk){try{ok=ahk.GhCheck();}catch(er){}}if(ok==1){ghAsk=true;}else toast('Already checking');}
 function resetEarned(btn){
 if(btn.getAttribute('data-sure')!=='1'){btn.setAttribute('data-sure','1');btn.textContent='Sure?';setTimeout(function(){btn.setAttribute('data-sure','0');btn.textContent='Reset';},2500);return;}
 btn.setAttribute('data-sure','0');btn.textContent='Reset';
 try{ahk.ResetSession();}catch(x){}
-renderEarned();renderTitles();toast('Session rewards cleared');
+renderEarned();renderTitles();renderBp();toast('Session rewards cleared');
 }
 function syncSegs(){
 var sg=document.querySelectorAll('.seg[data-key]'),i,j,os,w,idx,on;
@@ -3422,14 +4249,16 @@ $('mglider').style.left=(3+idx*92)+'px';
 var tg=S.hookMode==='toggle';
 $('modeDesc').textContent=tg?'Press the key once to fire, press it again to let go':'Hooks stay out while you hold the key';
 var k=keyName(S.hookKey);$('hookKeyLbl').textContent=k;$('homeHookKey').textContent=k;
-$('homeOdm').textContent=HOOKS[S.hookSide][0]+' ('+HOOKS[S.hookSide][1]+') · '+(tg?'Toggle':'Hold')+' mode'+(S.profile?' · '+S.profile:'');
+var kl=keyName(S.hookLeftKey||'q'),kr=keyName(S.hookRightKey||'e');
+$('hlLbl').textContent=kl;$('hrLbl').textContent=kr;$('tkL').textContent=kl;$('tkR').textContent=kr;$('tkBL').textContent=kl;$('tkBR').textContent=kr;
+$('homeOdm').textContent=HOOKS[S.hookSide][0]+' ('+hkeys(S.hookSide)+') · '+(tg?'Toggle':'Hold')+' mode'+(S.profile?' · '+S.profile:'');
 $('switchKeyLbl').textContent=S.switchKey?keyName(S.switchKey):'None';
 $('profActive').textContent=S.profile?'Active · '+S.profile:'No profile loaded';
 hookChip();
 }
 function hookChip(){
 var d=$('hookDot');setC(d,'on',macroOn&&!hooking&&!chatting);setC(d,'fire',hooking);
-$('hookState').textContent=chatting?'Paused · chat open':(hooking?'Hooking · '+HOOKS[S.hookSide][1]:(macroOn?'Ready · press '+keyName(S.hookKey):'Macro stopped'));
+$('hookState').textContent=chatting?'Paused · chat open':(hooking?'Hooking · '+hkeys(S.hookSide):(macroOn?'Ready · press '+keyName(S.hookKey):'Macro stopped'));
 }
 function onChat(on){chatting=(on==1);hookChip();return 1;}
 function onSide(s){S.hookSide=String(s);syncHookUI();onHook(hooking?1:0);return 1;}
@@ -3519,23 +4348,25 @@ function profNames(){var s='',a,o=[],i;if(ahk){try{s=String(ahk.ProfileList()||'
 function pget(n,k){try{return String(ahk.ProfileGet(n,k)||'');}catch(x){return '';}}
 function cleanName(s){return String(s||'').replace(/[^A-Za-z0-9 _\-]/g,'').replace(/^\s+|\s+$/g,'').slice(0,20);}
 function renderProfiles(){
-var box=$('profList'),names=profNames(),i,n,row,info,tt,side,rm,cnt,sw,b,cs,cc;
+var box=$('profList'),names=profNames(),i,n,row,info,tt,side,rm,cnt,sw,b,cs,cc,hl,hr;
 while(box.firstChild)box.removeChild(box.firstChild);
 if(!names.length){box.appendChild(el('div','desc empty','No profiles yet. Type a name above and click Save.'));return;}
 for(i=0;i<names.length;i++){
 n=names[i];side=pget(n,'hookSide');rm=pget(n,'remaps');cnt=rm?rm.split('|').length:0;sw=pget(n,'switchKey');cs=pget(n,'chords');cc=cs?cs.split('|').length:0;
+hl=pget(n,'hookLeftKey')||'q';hr=pget(n,'hookRightKey')||'e';
 row=el('div','row');info=el('div','grow');
 tt=el('div','title',n);if(n===S.profile)tt.appendChild(el('span','ptag','ACTIVE'));info.appendChild(tt);
-info.appendChild(el('div','desc',(HOOKS[side]?HOOKS[side][0]:'Double Hook')+' · '+(pget(n,'hookMode')==='toggle'?'Toggle':'Hold')+' · key '+keyName(pget(n,'hookKey'))+(sw?' · switch '+keyName(sw):'')+' · '+cnt+(cnt===1?' remap':' remaps')+(cc?' · '+cc+(cc===1?' chord':' chords'):'')));
+info.appendChild(el('div','desc',(HOOKS[side]?HOOKS[side][0]:'Double Hook')+' · '+(pget(n,'hookMode')==='toggle'?'Toggle':'Hold')+' · key '+keyName(pget(n,'hookKey'))+(sw?' · switch '+keyName(sw):'')+' · '+cnt+(cnt===1?' remap':' remaps')+(cc?' · '+cc+(cc===1?' chord':' chords'):'')+(hl!=='q'||hr!=='e'?' · hooks '+keyName(hl)+' / '+keyName(hr):'')));
 row.appendChild(info);
 b=el('div','btn sm pbtn','Load');b.setAttribute('data-act','load');b.setAttribute('data-name',n);row.appendChild(b);
 b=el('div','btn ghost sm pbtn','Update');b.setAttribute('data-act','update');b.setAttribute('data-name',n);row.appendChild(b);
+b=el('div','btn ghost sm pbtn','Code');b.setAttribute('data-act','code');b.setAttribute('data-name',n);row.appendChild(b);
 b=el('div','btn ghost sm pbtn','Delete');b.setAttribute('data-act','del');b.setAttribute('data-name',n);row.appendChild(b);
 box.appendChild(row);
 }
 }
 function reloadMacroKeys(){
-var ks=['hookKey','hookSide','hookMode','switchKey','remaps','chords','profile'],i;
+var ks=['hookKey','hookSide','hookMode','switchKey','remaps','chords','profile','hookLeftKey','hookRightKey'],i;
 for(i=0;i<ks.length;i++){try{S[ks[i]]=String(ahk.LoadSetting(ks[i],String(DEF[ks[i]])));}catch(x){}}
 syncHookUI();renderRemaps();renderChords();renderProfiles();
 }
@@ -3546,6 +4377,12 @@ if(ok==1){S.profile=name;if(isNew)$('profName').value='';renderProfiles();syncHo
 else toast('Could not save that profile');
 }
 function loadProfile(name){var ok=0;try{ok=ahk.ProfileLoad(name);}catch(x){}if(ok==1){reloadMacroKeys();toast('Loaded · '+name);}else toast('Could not load that profile');}
+function shareCode(n){var c='';try{c=String(ahk.ProfileCode(n)||'');}catch(x){}toast(c?'Share code copied · paste it to a friend':'Could not make a code for that profile');}
+function importCode(){
+var v=$('shareIn').value,name='';try{name=String(ahk.ProfileImport(v)||'');}catch(x){}
+if(name){$('shareIn').value='';renderProfiles();toast('Imported · '+name+' · click Load to use it');}
+else toast(v?'That is not a Nexus share code':'No Nexus share code on the clipboard');
+}
 function deleteProfile(n,btn){
 if(btn.getAttribute('data-sure')!=='1'){btn.setAttribute('data-sure','1');btn.textContent='Sure?';setTimeout(function(){btn.setAttribute('data-sure','0');btn.textContent='Delete';},2500);return;}
 try{ahk.ProfileDelete(n);}catch(x){}
@@ -3559,12 +4396,13 @@ hookChip();return 1;
 }
 function bindLbl(which){
 if(which==='hook')return $('hookKeyLbl');if(which==='toggle')return $('bindKey');if(which==='switch')return $('switchKeyLbl');
+if(which==='hl')return $('hlLbl');if(which==='hr')return $('hrLbl');
 if(which==='rfrom')return bindRow<0?$('addRemapTxt'):$('rk'+bindRow);
 if(which==='cfrom')return bindRow<0?$('addChordTxt'):$('ck'+bindRow);return null;
 }
 function startBind(which,row){
 if(binding||!ahk)return;
-if(which!=='hook'&&which!=='switch'&&which!=='rfrom'&&which!=='rto'&&which!=='cfrom'&&which!=='cto')which='toggle';
+if(which!=='hook'&&which!=='switch'&&which!=='rfrom'&&which!=='rto'&&which!=='cfrom'&&which!=='cto'&&which!=='hl'&&which!=='hr')which='toggle';
 binding=which;bindRow=(typeof row==='number')?row:-1;
 var b=bindLbl(which);if(b){b.textContent='Press a key';setC(b,'wait',true);}
 if(which==='rto'||which==='cto')toast('Press the key the game should get. Esc cancels.');
@@ -3584,10 +4422,16 @@ renderRemaps();return 1;
 }
 if(which==='cfrom'||which==='cto'){
 if(ok===1&&which==='cfrom'&&chordUsed(k,bindRow))toast(used);
-else if(ok===1&&which==='cfrom'){if(bindRow<0)C.push({f:k,t:['q','e']});else C[bindRow].f=k;commitChords(bindRow<0?'Chord added (both hooks) · add more game keys':'Chord key · '+keyName(k));return 1;}
+else if(ok===1&&which==='cfrom'){if(bindRow<0)C.push({f:k,t:[S.hookLeftKey||'q',S.hookRightKey||'e']});else C[bindRow].f=k;commitChords(bindRow<0?'Chord added (both hooks) · add more game keys':'Chord key · '+keyName(k));return 1;}
 else if(ok===1&&C[bindRow]){addChordKey(bindRow,k);return 1;}
 else toast(ok===2?used:'Key not changed');
 renderChords();return 1;
+}
+if(which==='hl'||which==='hr'){
+if(k){if(which==='hl')S.hookLeftKey=k;else S.hookRightKey=k;}
+syncHookUI();
+toast(ok===1?(which==='hl'?'Left':'Right')+' hook game key · '+keyName(k):(ok===2?'Use a different key for each hook':'Key not changed'));
+return 1;
 }
 if(which==='hook'){S.hookKey=k;syncHookUI();}
 else if(which==='switch'){S.switchKey=k;syncHookUI();}
@@ -3627,6 +4471,12 @@ if((n=up(t,'winbtn'))){if(ahk){try{if(n.id==='btnClose'){ahk.Close();}else{ahk.M
 if((n=up(t,'nav'))){showPage(n.getAttribute('data-page'));return;}
 if((n=up(t,'opt'))){showSub(n.getAttribute('data-sub'));return;}
 if((n=up(t,'sopt'))){k=n.parentNode.getAttribute('data-key');v=n.getAttribute('data-val');if(k&&v!==S[k]){save(k,v);syncSegs();toast((k==='missionPos'?'Mission overlay · ':'Overlay · ')+n.textContent);}return;}
+if((n=up(t,'popt'))){setPF(n.getAttribute('data-f'));return;}
+if((n=up(t,'pchip'))){toggleWish(n);return;}
+if(up(t,'bpset')){setBp();return;}
+if(up(t,'shareimp')){importCode();return;}
+if(up(t,'ghcheck')){ghCheck();return;}
+if(up(t,'histload')){loadHistory();toast('History reloaded');return;}
 if((n=up(t,'rchip'))){toggleRarity(n.getAttribute('data-r'));return;}
 if(up(t,'mprev')){if(ahk){try{ahk.PreviewMission();}catch(x){}}toast('Preview · look at the corner of your screen');return;}
 if((n=up(t,'earnreset'))){resetEarned(n);return;}
@@ -3637,9 +4487,9 @@ if((n=up(t,'kx'))){v=parseInt(n.getAttribute('data-i'),10);k=parseInt(n.getAttri
 if((n=up(t,'cbtn'))){v=parseInt(n.getAttribute('data-i'),10);if(n.getAttribute('data-act')==='del'){C.splice(v,1);commitChords('Chord removed');}else{startBind('cfrom',v);}return;}
 if(up(t,'openhist')){v=0;if(ahk){try{v=ahk.OpenHistory();}catch(x){}}toast(v==1?'Opening history.csv':'No rounds saved yet');return;}
 if(up(t,'profnew')){saveProfile($('profName').value,true);return;}
-if((n=up(t,'pbtn'))){k=n.getAttribute('data-name');v=n.getAttribute('data-act');if(v==='load')loadProfile(k);else if(v==='update')saveProfile(k,false);else deleteProfile(k,n);return;}
+if((n=up(t,'pbtn'))){k=n.getAttribute('data-name');v=n.getAttribute('data-act');if(v==='load')loadProfile(k);else if(v==='update')saveProfile(k,false);else if(v==='code')shareCode(k);else deleteProfile(k,n);return;}
 if((n=up(t,'mopt'))){k=n.getAttribute('data-mode');if(k&&k!==S.hookMode){save('hookMode',k);syncHookUI();toast((k==='toggle'?'Toggle':'Hold')+' mode');}return;}
-if((n=up(t,'htile'))){k=n.getAttribute('data-hook');if(HOOKS[k]&&k!==S.hookSide){save('hookSide',k);syncHookUI();toast(HOOKS[k][0]+' · '+HOOKS[k][1]);}return;}
+if((n=up(t,'htile'))){k=n.getAttribute('data-hook');if(HOOKS[k]&&k!==S.hookSide){save('hookSide',k);syncHookUI();toast(HOOKS[k][0]+' · '+hkeys(k));}return;}
 if((n=up(t,'tile'))){
 k=n.getAttribute('data-theme');
 if(k){if(k!==S.theme){applyTheme(k);save('theme',k);toast('Theme · '+THEMES[k].name);}return;}
@@ -3654,6 +4504,7 @@ if(up(t,'macrobtn')){toggleMacro();}
 };
 document.addEventListener('change',function(e){
 var t=e.target;if(!t||!t.getAttribute)return;
+if(t.id==='hDay'||t.id==='hRes'){renderHistory();return;}
 if(t.getAttribute('data-item')){saveItem(t.getAttribute('data-item'));return;}
 if((' '+t.className+' ').indexOf(' csel ')>-1){
 var ci=parseInt(t.getAttribute('data-i'),10);if(!C[ci])return;
@@ -3668,7 +4519,14 @@ if(binding){renderRemaps();return;}
 if(t.value==='__other'){startBind('rto',i);return;}
 R[i].t=t.value;commitRemaps('Game key · '+tName(t.value));
 },false);
-document.addEventListener('keydown',function(e){var t=e.target;if(!t||e.keyCode!==13)return;if(t.id==='profName')saveProfile(t.value,true);else if(t.getAttribute&&t.getAttribute('data-item'))t.blur();},false);
+document.addEventListener('keydown',function(e){
+var t=e.target;if(!t||e.keyCode!==13)return;
+if(t.id==='profName')saveProfile(t.value,true);
+else if(t.id==='shareIn')importCode();
+else if(t.id==='bpTier'||t.id==='bpXp'||t.id==='bpMax')setBp();
+else if(t.getAttribute&&t.getAttribute('data-item'))t.blur();
+},false);
+document.addEventListener('keyup',function(e){var t=e.target;if(t&&t.id==='hItem'){clearTimeout(histT);histT=setTimeout(renderHistory,250);}},false);
 window.onresize=function(){fit();};
     )"
 }
@@ -3820,6 +4678,7 @@ if(!BASE.hasOwnProperty(S.weather))S.weather=DEF.weather;
 cv=$('fx');cx=cv.getContext('2d');
 fit();buildTiles();bindRanges();syncAll();showPage('home');showSub('theme');startClock();
 try{$('verTxt').textContent='Nexus v'+ahk.Version();}catch(x){}
+try{$('ghRepo').textContent=ahk.Repo();$('ghState').textContent=ahk.GhState();}catch(x){}
 return 1;
 }
     )"
