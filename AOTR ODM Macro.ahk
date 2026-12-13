@@ -28,9 +28,10 @@ DetectHiddenWindows true
 ;                      can be turned off), or you rest the mouse on a perk.
 ;                      Names OCR cuts short or misreads are matched to the
 ;                      game's perk list ("MIGH" -> "Mighty"; see GamePerks).
-;                      Raid chests (Raider's Chest, Emperor's Trove) and Gems
-;                      are learned from their tooltip once (see GameItems);
-;                      after that the icon alone is enough. The flat blue bar
+;                      Raid chests (Raider's Chest, Emperor's Trove), Memory
+;                      Scrolls and Gems are learned from their tooltip once
+;                      (see GameItems); after that the icon alone is enough.
+;                      The flat blue bar
 ;                      reward (60 a mission) counts as Battle Pass XP, apart
 ;                      from EXP.
 ;                      Learned items and icons are in the "Nexus Rewards" folder.
@@ -46,7 +47,22 @@ DetectHiddenWindows true
 ;  Perks             : every perk in the game, ticked off as you get them
 ;                      ("Nexus Rewards\perks.ini"). Click one to wishlist it:
 ;                      a sound plays when it drops (once its name is read).
-;  History           : history.csv by day, result or item, with daily totals.
+;  History           : history.csv by day, result, map or item, with daily
+;                      totals, a chart and a list of your sessions
+;                      ("Nexus Rewards\sessions.csv", saved at Reset and exit).
+;  Map / difficulty  : pick where you play on Home (or with the map and
+;                      difficulty keys, which only change Nexus's own
+;                      setting); each round is saved with it.
+;  Goals             : up to 3 targets (gold, rounds, a tier, a perk...) with
+;                      progress on the overlay and a sound when reached.
+;  Planner           : battle pass season, weekly quests and tier rewards,
+;                      skill gold costs and drop chances, all from the game's
+;                      own data (NexusData, made from the decompile).
+;  Alerts            : Discord webhook messages for rare / wishlist drops,
+;                      goals and sessions; screenshots of rare drops in
+;                      "Nexus Rewards\Drops"; your own sounds in "Nexus Sounds"
+;                      (a file named after a cue, e.g. rare.wav or wish.mp3).
+;                      Hide from screen capture keeps Nexus out of recordings.
 ;  Updates           : when this file is saved with a higher NexusVersion,
 ;                      the running Nexus asks "New update would you like to
 ;                      download now?" Yes / No / Remind me later (30 min).
@@ -71,7 +87,7 @@ DetectHiddenWindows true
 
 ; Raise this when the file changes: a running Nexus with "Update alerts" on
 ; sees the new number, checks the file and asks to reload itself.
-NexusVersion := "1.5"
+NexusVersion := "1.6"
 
 ; GitHub repository (owner/name) whose releases Nexus checks for updates
 NexusRepo := "notfunyda/aotr-nexus"
@@ -195,6 +211,24 @@ class Nexus {
         this.bpXp := NumOr(this.Load("bpXp", 0), 0)
         this.bpMax := NumOr(this.Load("bpMax", 0), 0)
 
+        ; Where you're playing (Home, or the map / difficulty keys): saved with each round
+        this.curMap := GameMapName(this.Load("curMap", ""))
+        this.curDiff := GameDiffName(this.Load("curDiff", ""))
+        this.mapKey := "", this.diffKey := "", this.mapBound := "", this.diffBound := ""
+        this.mapHeld := false, this.diffHeld := false
+        this.whereCond := ObjBindMethod(this, "WhereAllowed")
+
+        ; Goals (up to 3), counted from when each was set
+        this.goals := GoalsParse(this.Load("goals", ""))
+
+        ; Alerts: your Discord webhook, screenshots of rare / wishlist drops
+        this.dcUrl := WebhookOk(this.Load("dcUrl", "")) ? this.Load("dcUrl", "") : ""
+        for k in ["dcRare", "dcWish", "dcGoal", "dcSession", "dcShot", "shotOn"]
+            this.%k% := NumOr(this.Load(k, 1), 1)
+        this.dcQueue := [], this.dcBusy := false, this.dcLast := ""
+        ; Windows 10 2004+: Nexus's windows are left out of screen captures and streams
+        this.hideCap := NumOr(this.Load("hideCap", 0), 0)
+
         ; Auto-update: reload when this file gets a new NexusVersion
         this.autoUpdate := NumOr(this.Load("autoUpdate", 1), 1)
         this.selfPath := A_ScriptFullPath
@@ -229,6 +263,9 @@ class Nexus {
             this.RebindHook("F")
         if !this.RebindSwitch(this.switchKey)
             this.RebindSwitch("")
+        for kind in ["map", "diff"]
+            if !this.RebindWhere(kind, this.Load(kind "Key", ""))
+                this.RebindWhere(kind, "")
         this.ApplyRemaps(this.Load("remaps", ""))
         this.ApplyChords(this.Load("chords", ""))
         HotIf(this.chatCond)
@@ -265,6 +302,7 @@ class Nexus {
         }
 
         this.OverlayInit()
+        this.ApplyCapture()
         if IsObject(this.resumed) {
             ; after an update: same macro state and window state as before
             if this.resumed.macro {
@@ -303,6 +341,10 @@ class Nexus {
             return this.Rebind(value) ? 1 : 0
         if (key = "hookKey")
             return this.RebindHook(value) ? 1 : 0
+        if (key = "curMap" || key = "curDiff")
+            return (this.SetWhere((key = "curMap") ? "map" : "diff", value) = value) ? 1 : 0
+        if (key = "dcUrl" || key = "goals" || key = "mapKey" || key = "diffKey")
+            return 0                         ; set through SetWebhook / the goal list / a key bind
         IniWrite(value, this.ini, "Nexus", key)
         if (key = "hookSide" || key = "hookMode") {
             this.HookRelease()
@@ -335,6 +377,11 @@ class Nexus {
                 this.Cue("wish", true)
         } else if (key = "ghUpdate") {
             this.ghUpdate := NumOr(value, 1)
+        } else if (key = "dcRare" || key = "dcWish" || key = "dcGoal" || key = "dcSession" || key = "dcShot" || key = "shotOn") {
+            this.%key% := NumOr(value, 1)
+        } else if (key = "hideCap") {
+            this.hideCap := NumOr(value, 0)
+            this.ApplyCapture()
         } else if (key = "sounds") {
             this.sounds := NumOr(value, 1)
             this.Cue("on")
@@ -375,6 +422,10 @@ class Nexus {
         if (role != "hook" && key = this.hookKey)
             return true
         if (role != "switch" && this.switchKey != "" && key = this.switchKey)
+            return true
+        if (role != "map" && this.mapKey != "" && key = this.mapKey)
+            return true
+        if (role != "diff" && this.diffKey != "" && key = this.diffKey)
             return true
         if (role != "remap") {
             for r in this.remapList
@@ -475,6 +526,80 @@ class Nexus {
         return true
     }
 
+    ; Binds the map or difficulty key (kind = map | diff, "" = no key). Each
+    ; press moves Nexus's own setting to the next map / difficulty; the key
+    ; still reaches the game (~) and nothing is sent to it.
+    RebindWhere(kind, key) {
+        key := Trim(key)
+        if (key != "" && (!ValidKeyName(key) || this.KeyInUse(key, kind)))
+            return false
+        old := this.%kind%Bound
+        HotIf(this.whereCond)
+        if (old != "") {
+            try Hotkey("~*" old, "Off")
+            try Hotkey("~*" old " up", "Off")
+        }
+        ok := true
+        if (key != "") {
+            try {
+                Hotkey("~*" key, ObjBindMethod(this, "WhereNext", kind), "On")
+                Hotkey("~*" key " up", ObjBindMethod(this, "WhereUp", kind), "On")
+            } catch {
+                ok := false
+                try Hotkey("~*" key, "Off")
+                if (old != "") {
+                    try Hotkey("~*" old, ObjBindMethod(this, "WhereNext", kind), "On")
+                    try Hotkey("~*" old " up", ObjBindMethod(this, "WhereUp", kind), "On")
+                }
+            }
+        }
+        HotIf()
+        if !ok
+            return false
+        this.%kind%Key := key, this.%kind%Bound := key, this.%kind%Held := false
+        IniWrite(key, this.ini, "Nexus", kind "Key")
+        return true
+    }
+
+    ; Map / difficulty keys work in Roblox, not while binding a key or chatting
+    WhereAllowed(*) => !this.capturing && !this.chatting && RobloxActive()
+
+    WhereNext(kind, *) {
+        if this.%kind%Held                ; ignore key auto-repeat
+            return
+        this.%kind%Held := true
+        list := (kind = "map") ? GameMaps() : GameDiffs()
+        cur := (kind = "map") ? this.curMap : this.curDiff
+        i := 0
+        for n in list
+            if (n = cur)
+                i := A_Index
+        this.SetWhere(kind, list[Mod(i, list.Length) + 1])
+        this.Cue("tick")
+    }
+
+    WhereUp(kind, *) {
+        this.%kind%Held := false
+    }
+
+    ; Sets the map or difficulty ("" = not set). An unknown name changes
+    ; nothing. Returns the value now in use.
+    SetWhere(kind, name) {
+        n := (kind = "map") ? GameMapName(name) : GameDiffName(name)
+        if (Trim(name) != "" && n = "")
+            return (kind = "map") ? this.curMap : this.curDiff
+        if (kind = "map")
+            this.curMap := n
+        else
+            this.curDiff := n
+        IniWrite(n, this.ini, "Nexus", (kind = "map") ? "curMap" : "curDiff")
+        this.ovNote := "Playing  ·  " this.WhereText(), this.ovNoteUntil := A_TickCount + 3000
+        try this.wnd.onWhere()
+        return n
+    }
+
+    WhereText() => (this.curMap = "" && this.curDiff = "") ? "map not set" : Trim(this.curMap "  ·  " this.curDiff, " ·")
+
     ; The game key the hook sends for one side (left / right). 1 = set,
     ; 2 = not allowed (not a key, F12 / Esc, or the other side's key).
     SetHookGameKey(side, key) {
@@ -537,6 +662,7 @@ class Nexus {
     ; for the hook and quick switch keys).
     ; which = toggle | hook | switch : binds it right away
     ;         hl | hr                : sets the game key for the left / right hook
+    ;         mapk | diffk           : binds the map / difficulty key (Backspace removes it)
     ;         rfrom | rto            : just reports it (the page adds the remap)
     ;         cfrom | cto            : just reports it (the page edits the chord)
     CaptureKey(which := "toggle") {
@@ -579,6 +705,12 @@ class Nexus {
                 status := this.RebindSwitch("") ? 1 : 0
             } else if (which = "hl" || which = "hr") {
                 status := this.SetHookGameKey((which = "hl") ? "left" : "right", key)
+            } else if (which = "mapk" || which = "diffk") {
+                kind := (which = "mapk") ? "map" : "diff"
+                if (key = "Backspace")
+                    status := this.RebindWhere(kind, "") ? 1 : 0
+                else
+                    status := this.KeyInUse(key, kind) ? 2 : this.RebindWhere(kind, key) ? 1 : 0
             } else if this.KeyInUse(key, which) {
                 status := 2
             } else if (which = "hook") {
@@ -599,6 +731,10 @@ class Nexus {
             result := this.hookLeft
         else if (which = "hr")
             result := this.hookRight
+        else if (which = "mapk")
+            result := this.mapKey
+        else if (which = "diffk")
+            result := this.diffKey
         try Hotkey("~" this.toggleKey, this.toggleFn, "On")
         this.capturing := false
         try this.wnd.onKeyBound(which, result, status)
@@ -833,10 +969,18 @@ class Nexus {
         this.ReleaseGame()
     }
 
-    ; On exit or reload: nothing stays held, finished rounds are saved
-    OnQuit(*) {
+    ; On exit or reload: nothing stays held, finished rounds are saved.
+    ; A real exit (not the restart of an update) also ends the session: its
+    ; summary goes to sessions.csv (and to Discord if that alert is on).
+    OnQuit(reason := "", *) {
         this.ReleaseAll()
         try this.LogPending()
+        if (reason != "Reload") {
+            s := 0
+            try s := this.SaveSessionSummary()
+            if (IsObject(s) && this.dcUrl != "" && this.dcSession)
+                try DiscordPostNow(this.dcUrl, SessionText(s))
+        }
         return 0
     }
 
@@ -976,6 +1120,9 @@ class Nexus {
     }
 
     ; ----- Sound cues: short tones made once into the temp folder -----
+    ; Your own sound for a cue is a file named after it in "Nexus Sounds" next
+    ; to this script (rare.wav, wish.mp3, ...); it plays instead of the tone.
+    ; 16-bit WAVs follow the volume slider, other files play as they are.
     MakeSounds() {
         dir := A_Temp "\Nexus Sounds"
         try DirCreate(dir)
@@ -990,14 +1137,90 @@ class Nexus {
             WriteTone(dir "\update.wav", [[660, 70], [880, 70], [660, 120]], v * 0.8)
             WriteTone(dir "\rare.wav", [[988, 70], [1319, 70], [1568, 80], [1976, 240]], v * 0.85)
             WriteTone(dir "\wish.wav", [[1047, 80], [1568, 80], [2093, 140], [1568, 70], [2093, 260]], v * 0.85)
+            WriteTone(dir "\goal.wav", [[784, 90], [1047, 90], [1319, 90], [1568, 320]], v * 0.85)
         }
         this.sndDir := dir
+        this.sndFile := Map()
+        for c in SoundCues() {
+            f := CustomSound(c[1])
+            if (f = "")
+                continue
+            tmp := dir "\custom-" c[1] ".wav"
+            this.sndFile[c[1]] := (SubStr(f, -4) = ".wav" && ScaleWav(f, tmp, v)) ? tmp : f
+        }
     }
 
     ; force = play even with Sound cues off (the rare drop sound has its own switch)
     Cue(name, force := false) {
         if (this.sounds || force)
-            try SoundPlay(this.sndDir "\" name ".wav")
+            try SoundPlay(this.sndFile.Has(name) ? this.sndFile[name] : this.sndDir "\" name ".wav")
+    }
+
+    ; Sound cues for Settings > Alerts: cue <tab> label <tab> your file name ("" = built-in tone)
+    SoundList() {
+        out := ""
+        for c in SoundCues() {
+            f := CustomSound(c[1])
+            SplitPath(f, &fn)
+            out .= c[1] "`t" c[2] "`t" (f = "" ? "" : fn) "`n"
+        }
+        return RTrim(out, "`n")
+    }
+
+    ; Lets you pick a WAV or MP3 for a cue; it's copied into "Nexus Sounds"
+    SoundPick(cue) {
+        label := ""
+        for c in SoundCues()
+            if (c[1] = cue)
+                label := c[2]
+        if (label = "")
+            return
+        this.gui.Opt("+OwnDialogs")
+        f := FileSelect(1, , "Nexus · sound for " label, "Sounds (*.wav; *.mp3)")
+        if (f = "")
+            return
+        SplitPath(f, , , &ext)
+        ext := StrLower(ext)
+        msg := ""
+        if !(ext = "wav" || ext = "mp3")
+            msg := "Pick a WAV or MP3 file"
+        else if (FileGetSize(f) > 10 * 1024 * 1024)
+            msg := "That file is over 10 MB"
+        if (msg = "") {
+            dir := A_ScriptDir "\Nexus Sounds"
+            try {
+                DirCreate(dir)
+                SoundPlay("NonexistentNexusSound.wav")
+            }
+            tmp := dir "\" cue ".new"
+            try {
+                FileCopy(f, tmp, 1)                 ; first, so picking the file that is already there works too
+                for e in ["wav", "mp3"]
+                    try FileDelete(dir "\" cue "." e)
+                FileMove(tmp, dir "\" cue "." ext, 1)
+                msg := label " · your sound is set"
+            } catch {
+                try FileDelete(tmp)
+                msg := "Couldn't copy that file"
+            }
+            this.MakeSounds()
+            this.Cue(cue, true)
+        }
+        try this.wnd.onSounds(msg)
+    }
+
+    ; Back to the built-in tone (removes the file from "Nexus Sounds")
+    SoundReset(cue) {
+        known := false
+        for c in SoundCues()
+            known := known || (c[1] == cue)
+        if !known
+            return 0
+        try SoundPlay("NonexistentNexusSound.wav")
+        for e in ["wav", "mp3"]
+            try FileDelete(A_ScriptDir "\Nexus Sounds\" cue "." e)
+        this.MakeSounds()
+        return 1
     }
 
     ; ----- Status overlay: small click-through label over the game -----
@@ -1019,7 +1242,11 @@ class Nexus {
         ; held game keys (only inside the window while "Held keys on overlay" is on)
         ov.SetFont("s8 bold c6B7280", "Segoe UI")
         this.ovKeys := ov.Add("Text", "x" P(12) " y" P(61) " w" P(190), "")
-        this.ovH := this.ovKeysOn ? 82 : 64
+        ; the first goal not reached yet (under the held keys line when that's on)
+        this.ovGoal := ov.Add("Text", "x" P(12) " y" P(this.ovKeysOn ? 79 : 61) " w" P(190), "")
+        this.ovGoalY := this.ovKeysOn ? 79 : 61
+        this.ovKeys.Visible := this.ovKeysOn ? true : false
+        this.ovH := this.OverlayHeight()
         ov.Show("Hide w" P(206) " h" P(this.ovH))
         DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", ov.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
         WinSetTransparent(235, ov)
@@ -1057,20 +1284,29 @@ class Nexus {
             held .= (held = "" ? "" : "  ") KeyShort(k)
         keys := (held = "") ? "Holding  ·  nothing" : "Holding  ·  " held
         kcol := (held = "") ? "6B7280" : this.accent
-        key := state "|" color "|" info "|" this.accent "|" keys
+        title := "NEXUS  ·  " ((this.curMap = "" && this.curDiff = "") ? "ODM" : StrUpper(this.WhereText()))
+        goal := this.GoalLine()
+        key := state "|" color "|" info "|" this.accent "|" keys "|" title "|" goal
         if (key != this.ovKey) {
             this.ovState.Value := state
             this.ovInfo.Value := info
             this.ovDot.SetFont("c" color)
+            this.ovTitle.Value := title
             this.ovTitle.SetFont("c" this.accent)
             this.ovKeys.Value := keys
             this.ovKeys.SetFont("c" kcol)
+            this.ovGoal.Value := goal
+            this.ovGoal.SetFont("cA09CB8")
             this.ovKey := key
         }
-        want := this.ovKeysOn ? 82 : 64
-        if (want != this.ovH) {                  ; held keys line turned on / off
+        want := this.OverlayHeight()
+        if (want != this.ovH) {                  ; held keys / goal line turned on or off
             this.ovH := want
             s := A_ScreenDPI / 96
+            gy := this.ovKeysOn ? 79 : 61
+            if (gy != this.ovGoalY)
+                this.ovGoal.Move(, Round(gy * s)), this.ovGoalY := gy
+            this.ovKeys.Visible := this.ovKeysOn ? true : false
             this.ov.Move(, , Round(206 * s), Round(want * s))
             this.ovPos := ""                     ; bottom corners move with the height
         }
@@ -1082,6 +1318,9 @@ class Nexus {
             this.ovPos := pos
         }
     }
+
+    ; 64 px, plus a line for held keys and one for a goal
+    OverlayHeight() => 64 + (this.ovKeysOn ? 18 : 0) + (this.GoalLine() != "" ? 18 : 0)
 
     OverlayXY(robloxActive) {
         WinGetPos(, , &ow, &oh, this.ov)
@@ -1192,7 +1431,72 @@ class Nexus {
             this.rwScreen := false
             this.rwGone := A_TickCount
             this.LogPending()             ; names read on that screen are in by now
+            try this.FinishRound(this.rwRound)
         }
+    }
+
+    ; The reward screen closed: names are read by now, so a rare or wishlisted
+    ; drop gets its screenshot saved and its Discord alert sent. Once per round.
+    FinishRound(rd) {
+        if (!IsObject(rd) || rd.HasOwnProp("finished"))
+            return
+        rd.finished := true
+        rare := [], wish := []
+        for r in rd.rewards {
+            it := this.items.Has(r.id) ? this.items[r.id] : {name: "Item", type: "other"}
+            if IsCurrency(it.type)
+                continue
+            nm := (r.HasOwnProp("name") && r.name != "") ? r.name : it.name
+            if r.HasOwnProp("wish")
+                wish.Push(nm)
+            else if ((r.rarity = "legendary" || r.rarity = "mythic") && it.type != "chest")
+                rare.Push(RegExMatch(nm, "i)\b" r.rarity "\b") ? nm : StrTitle(r.rarity) " " nm)
+        }
+        shot := ""
+        if ((rare.Length || wish.Length) && rd.HasOwnProp("shot") && IsObject(rd.shot))
+            shot := this.SaveShot(rd, wish.Length ? wish[1] : rare[1])
+        rd.shot := 0                      ; frees the picture
+        if (this.dcUrl = "")
+            return
+        lines := []
+        if this.dcWish
+            for n in wish
+                lines.Push("Wishlist drop: **" n "**")
+        if this.dcRare
+            for n in rare
+                lines.Push("Rare drop: **" n "**")
+        if !lines.Length
+            return
+        where := Trim((rd.HasOwnProp("map") ? rd.map : "") " - " (rd.HasOwnProp("diff") ? rd.diff : ""), " -")
+        this.DcSend(JoinList(lines, "`n") "`n" rd.title (where != "" ? " (" where ")" : ""), this.dcShot ? shot : "")
+    }
+
+    ; The whole game window right now (at most 1920 wide), with Nexus's
+    ; overlays hidden for a moment; kept until the reward screen closes
+    GrabShot() {
+        g := this.gameRect
+        if (g[3] < 300 || g[4] < 200)
+            return 0
+        hid := false
+        if (this.HasOwnProp("ov") && this.ovShown && !this.hideCap) {
+            this.ov.Hide(), this.ovShown := false, hid := true
+            Sleep(30)
+        }
+        k := Min(1, 1920 / g[3])
+        d := DibFromScreen(g[1], g[2], g[3], g[4], Round(g[3] * k), Round(g[4] * k))
+        return d                         ; (the status overlay comes back on the next tick)
+    }
+
+    ; Saves a round's screenshot as JPG: "Nexus Rewards\Drops" with Drop
+    ; screenshots on, else only a temp file for the Discord message
+    SaveShot(rd, label) {
+        dir := this.shotOn ? this.rwDir "\Drops" : A_Temp "\Nexus Drops"
+        try DirCreate(dir)
+        stamp := RegExReplace(rd.time, "[: ]", "-")
+        p := dir "\" stamp " " Trim(SubStr(RegExReplace(label, "[^A-Za-z0-9 '\-]"), 1, 40)) ".jpg"
+        d := rd.shot, ok := false
+        try ok := DibSaveImage(d, 0, 0, d.w, d.h, p)
+        return ok ? p : ""
     }
 
     MissionRead(tries) {
@@ -1221,7 +1525,12 @@ class Nexus {
             this.HoverOn()
             return
         }
-        rd := {sig: sig, title: this.rwTitle, rewards: rewards, words: this.rwWords, plain: []}
+        rd := {sig: sig, title: this.rwTitle, rewards: rewards, words: this.rwWords, plain: []
+            , time: FormatTime(, "yyyy-MM-dd HH:mm:ss"), map: this.curMap, diff: this.curDiff, shot: 0}
+        if (this.shotOn || (this.dcShot && this.dcUrl != ""))
+            try rd.shot := this.GrabShot()     ; before any tooltip shows (saved only for a rare drop)
+        if (IsObject(this.rwRound) && this.rwRound != rd)
+            try this.FinishRound(this.rwRound)  ; a screen that closed without being noticed
         this.rwRound := rd
         if this.autoHover {
             ; read the perk names first, then show the overlay with them
@@ -1378,8 +1687,14 @@ class Nexus {
 
     IsCur(id) => this.items.Has(id) && IsCurrency(this.items[id].type)
 
-    ; The icon alone says what it is (gold, gems, EXP, a chest): no tooltip to read
-    KnownIcon(id) => this.items.Has(id) && (IsCurrency(this.items[id].type) || this.items[id].type = "chest")
+    ; The icon alone says what it is (gold, gems, EXP, a chest, a named game item
+    ; like Memory Scroll): no tooltip to read
+    KnownIcon(id) {
+        if !this.items.Has(id)
+            return false
+        t := this.items[id].type
+        return IsCurrency(t) || t = "chest" || GameItemName(this.items[id].name) != ""
+    }
 
     ; A tooltip naming a known game item (a chest, Gems) teaches Nexus that icon:
     ; the item takes the game's name and type, so next time the icon is enough.
@@ -1497,11 +1812,14 @@ class Nexus {
         }
         ; same reward objects as the round itself, so perk names read later show up here too
         this.roundLog.Push({time: FormatTime(, "yyyy-MM-dd HH:mm:ss"), title: this.rwTitle, rewards: rewards, logged: false
-            , tick: tick, dur: dur})
-        rare := false, bp := 0
+            , tick: tick, dur: dur, map: this.curMap, diff: this.curDiff})
+        rare := false, bp := 0, earned := Map("rounds", 1)
         for r in rewards {
-            if (this.items.Has(r.id) && this.items[r.id].type = "bpxp")
+            type := this.items.Has(r.id) ? this.items[r.id].type : "other"
+            if (type = "bpxp")
                 bp += r.count
+            if IsCurrency(type)
+                earned[type] := (earned.Has(type) ? earned[type] : 0) + r.count
             name := r.HasOwnProp("name") ? r.name : ""
             key := r.id "|" r.rarity "|" name
             if this.session.Has(key)
@@ -1513,6 +1831,10 @@ class Nexus {
         }
         if bp
             this.BpAdd(bp)
+        for g in this.goals
+            if (!g.done && earned.Has(g.type))
+                g.got += earned[g.type]
+        this.GoalsCheck()
         if (rare && this.rareAlert)
             this.Cue("rare", true)
         else
@@ -1553,7 +1875,7 @@ class Nexus {
                 this.items[id] := {id: id, name: seed.name, type: seed.type, sig: seed.sig}
                 this.SaveItem(this.items[id])
             } else if ((found.type = "other" && (RegExMatch(found.name, "^New item \d+$") || found.name = seed.name))
-                || (seed.HasOwnProp("was") && found.name = seed.was && found.type != seed.type)) {
+                || (seed.HasOwnProp("was") && found.name = seed.was)) {
                 found.name := seed.name, found.type := seed.type
                 this.SaveItem(found)
             }
@@ -1618,7 +1940,7 @@ class Nexus {
             label := name "  ·  " StrTitle(rarity)
         else    ; "Rare Perk" already says its rarity
             label := RegExMatch(it.name, "i)\b" rarity "\b") ? it.name : it.name "  ·  " StrTitle(rarity)
-        return {cur: cur, named: (name != "" || chest), color: TypeColor(it.type, rarity), icon: this.IconPath(id)
+        return {cur: cur, named: (name != "" || chest || GameItemName(it.name) != ""), color: TypeColor(it.type, rarity), icon: this.IconPath(id)
             , label: label, amount: cur ? NumFmt(count) : "×" count}
     }
 
@@ -1664,12 +1986,15 @@ class Nexus {
     ; This session's rounds grouped by the reward screen's title ("Mission Completed"):
     ; title <tab> rounds <tab> gold <tab> exp <tab> gems <tab> legendary + mythic items <tab> battle pass XP
     ;       <tab> timed rounds <tab> their total ms <tab> fastest ms <tab> gold in the timed rounds
+    ; (rounds with a map / difficulty set are grouped apart: "Mission Completed  ·  Forest  ·  Severe")
     TitleList() {
         t := Map(), order := []
         for rd in this.roundLog {
-            if !t.Has(rd.title)
-                t[rd.title] := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, timed: 0, ms: 0, best: 0, tgold: 0}, order.Push(rd.title)
-            e := t[rd.title]
+            where := Trim((rd.HasOwnProp("map") ? rd.map : "") "  ·  " (rd.HasOwnProp("diff") ? rd.diff : ""), " ·")
+            title := rd.title (where != "" ? "  ·  " where : "")
+            if !t.Has(title)
+                t[title] := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, timed: 0, ms: 0, best: 0, tgold: 0}, order.Push(title)
+            e := t[title]
             e.rounds += 1
             d := rd.HasOwnProp("dur") ? rd.dur : 0
             if d {
@@ -1711,13 +2036,15 @@ class Nexus {
             return true
         }
         f := this.rwDir "\history.csv"
-        s := FileExist(f) ? "" : CsvRow(["Time", "Result", "Item", "Type", "Rarity", "Count"])
+        this.HistoryHeader(f)
+        s := FileExist(f) ? "" : CsvRow(HistoryColumns())
         for rd in pend {
             for r in rd.rewards {
                 it := this.items.Has(r.id) ? this.items[r.id] : {name: "Item", type: "other"}
                 cur := IsCurrency(it.type)
                 name := (!cur && r.HasOwnProp("name") && r.name != "") ? r.name : it.name
-                s .= CsvRow([rd.time, rd.title, name, it.type, (cur || it.type = "chest") ? "" : r.rarity, r.count])
+                s .= CsvRow([rd.time, rd.title, name, it.type, (cur || it.type = "chest") ? "" : r.rarity, r.count
+                    , rd.HasOwnProp("map") ? rd.map : "", rd.HasOwnProp("diff") ? rd.diff : ""])
             }
         }
         try {
@@ -1729,6 +2056,25 @@ class Nexus {
         for rd in pend
             rd.logged := true
         return true
+    }
+
+    ; A history.csv from before 1.6 has 6 columns: its header line gets the
+    ; Map and Difficulty columns once (rows are untouched; old rows just have
+    ; them empty). Skipped while the file is locked, tried again next time.
+    HistoryHeader(f) {
+        if (this.HasOwnProp("histHeadOk") || !FileExist(f))
+            return
+        old := CsvRow(["Time", "Result", "Item", "Type", "Rarity", "Count"])
+        try {
+            txt := FileRead(f, "UTF-8")
+            if (SubStr(txt, 1, StrLen(old)) == old) {
+                tmp := f ".tmp"
+                try FileDelete(tmp)
+                FileAppend(CsvRow(HistoryColumns()) SubStr(txt, StrLen(old) + 1), tmp, "UTF-8")
+                FileMove(tmp, f, 1)
+            }
+            this.histHeadOk := true
+        }
     }
 
     ; Opens history.csv in its default program (1), or 0 if there's none yet
@@ -1746,7 +2092,7 @@ class Nexus {
     }
 
     ; history.csv for the History page, oldest first (the last 10,000 rows):
-    ; time <tab> result <tab> item <tab> type <tab> rarity <tab> count
+    ; time <tab> result <tab> item <tab> type <tab> rarity <tab> count <tab> map <tab> difficulty
     HistoryRows() {
         this.LogPending()
         f := this.rwDir "\history.csv"
@@ -1756,9 +2102,11 @@ class Nexus {
         for row in CsvRead(f, 10000) {
             if (row.Length < 6 || row[1] = "Time" || !IsInteger(row[6]))
                 continue
-            Loop 5
-                row[A_Index] := RegExReplace(row[A_Index], "[\t\r\n]", " ")
-            out .= row[1] "`t" row[2] "`t" row[3] "`t" row[4] "`t" row[5] "`t" Integer(row[6]) "`n"
+            while (row.Length < 8)
+                row.Push("")                  ; rows from before 1.6: no map / difficulty
+            for i in [1, 2, 3, 4, 5, 7, 8]
+                row[i] := RegExReplace(row[i], "[\t\r\n]", " ")
+            out .= row[1] "`t" row[2] "`t" row[3] "`t" row[4] "`t" row[5] "`t" Integer(row[6]) "`t" row[7] "`t" row[8] "`n"
         }
         return RTrim(out, "`n")
     }
@@ -1810,6 +2158,9 @@ class Nexus {
         if (name = "")
             return
         r.got := true
+        for g in this.goals
+            if (g.type = "perk" && !g.done && g.perk = name)
+                g.got += r.count
         isNew := !this.perks.Has(name)
         if isNew
             this.perks[name] := {count: 0, first: FormatTime(, "yyyy-MM-dd HH:mm:ss")}
@@ -1817,6 +2168,7 @@ class Nexus {
         e.count += r.count
         try IniWrite(e.count "|" e.first, this.rwDir "\perks.ini", "perks", name)
         if this.wishlist.Has(name) {
+            r.wish := true                     ; for the screenshot and the Discord alert
             if this.wishAlert
                 this.Cue("wish", true)
             this.ovNote := "Wishlist drop  ·  " name, this.ovNoteUntil := A_TickCount + 8000
@@ -1824,6 +2176,7 @@ class Nexus {
         } else if isNew {
             this.ovNote := "New perk  ·  " name, this.ovNoteUntil := A_TickCount + 6000
         }
+        this.GoalsCheck()                      ; after the notes above, so "Goal reached" is the one shown
         try this.wnd.onPerks()
     }
 
@@ -1879,6 +2232,7 @@ class Nexus {
         IniWrite(tier, this.ini, "Nexus", "bpTier")
         IniWrite(xp, this.ini, "Nexus", "bpXp")
         IniWrite(need, this.ini, "Nexus", "bpMax")
+        this.GoalsCheck()
         return 1
     }
 
@@ -1902,10 +2256,233 @@ class Nexus {
 
     ResetSession() {
         this.LogPending()
+        s := 0
+        try s := this.SaveSessionSummary()
+        if (IsObject(s) && this.dcUrl != "" && this.dcSession)
+            this.DcSend(SessionText(s))
         this.session := Map()
         this.rounds := 0
         this.roundLog := []
         this.trackStart := EpochMs()
+        return 1
+    }
+
+    ; ----- Session summaries ("Nexus Rewards\sessions.csv") -----
+    ; A session runs from the start of Nexus (or Reset) to Reset or exit; an
+    ; update's restart keeps it going. Returns 0 if it had no rounds.
+    SessionSummary() {
+        if !this.roundLog.Length
+            return 0
+        s := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, best: "", where: ""}
+        bestRank := 0, places := Map()
+        for rd in this.roundLog {
+            s.rounds += 1
+            w := Trim((rd.HasOwnProp("map") ? rd.map : "") " " (rd.HasOwnProp("diff") ? rd.diff : ""))
+            if (w != "")
+                places[w] := (places.Has(w) ? places[w] : 0) + 1
+            for r in rd.rewards {
+                type := this.items.Has(r.id) ? this.items[r.id].type : "other"
+                if IsCurrency(type) {
+                    s.%type% += r.count
+                    continue
+                }
+                rank := RarityRank(r.rarity)
+                if (type = "chest")
+                    continue
+                if (rank >= 5)
+                    s.rare += r.count
+                if (rank > bestRank) {
+                    bestRank := rank
+                    nm := (r.HasOwnProp("name") && r.name != "") ? r.name : this.items.Has(r.id) ? this.items[r.id].name : "Item"
+                    s.best := RegExMatch(nm, "i)\b" r.rarity "\b") ? nm : nm " (" r.rarity ")"
+                }
+            }
+        }
+        n := 0
+        for w, c in places
+            if (c > n)
+                s.where := w, n := c
+        s.start := EpochLocal(this.trackStart)
+        s.end := FormatTime(, "yyyy-MM-dd HH:mm:ss")
+        s.minutes := Max(1, Round((EpochMs() - this.trackStart) / 60000))
+        return s
+    }
+
+    SaveSessionSummary() {
+        s := this.SessionSummary()
+        if !IsObject(s)
+            return 0
+        f := this.rwDir "\sessions.csv"
+        row := (FileExist(f) ? "" : CsvRow(SessionColumns()))
+            . CsvRow([s.start, s.end, s.minutes, s.rounds, s.gold, s.exp, s.gems, s.bpxp, s.rare, s.best, s.where])
+        try {
+            DirCreate(this.rwDir)
+            FileAppend(row, f, "UTF-8")
+        }
+        return s
+    }
+
+    ; sessions.csv for the History page, oldest first (the last 200):
+    ; start <tab> end <tab> minutes <tab> rounds <tab> gold <tab> exp <tab> gems <tab> bp xp <tab> rare <tab> best <tab> where
+    SessionRows() {
+        f := this.rwDir "\sessions.csv"
+        if !FileExist(f)
+            return ""
+        out := ""
+        for row in CsvRead(f, 200) {
+            if (row.Length < 11 || row[1] = "Start" || !IsInteger(row[4]))
+                continue
+            ln := ""
+            Loop 11
+                ln .= (A_Index = 1 ? "" : "`t") RegExReplace(row[A_Index], "[\t\r\n]", " ")
+            out .= ln "`n"
+        }
+        return RTrim(out, "`n")
+    }
+
+    ; ----- Goals: up to 3, counted from when they were set -----
+    ; type = gold | exp | gems | bpxp | rounds (earned since) | tier (battle
+    ; pass tier to reach) | perk (that perk got since). 1 = added, 0 = not valid.
+    GoalAdd(type, target, perk := "") {
+        if (this.goals.Length >= 3 || !RegExMatch(type, "^(gold|exp|gems|bpxp|rounds|tier|perk)$"))
+            return 0
+        if (type = "perk") {
+            if ((perk := GamePerkName(perk)) = "")
+                return 0
+            target := 1
+        } else {
+            target := ParseAmount(target)
+            if (target < 1 || target > 1000000000000)
+                return 0
+            if (type = "tier" && (target > 9999 || this.bpMax <= 0 || target <= this.bpTier))
+                return 0
+            perk := ""
+        }
+        this.goals.Push({type: type, target: target, got: 0, done: 0, perk: perk})
+        this.GoalsSave()
+        return 1
+    }
+
+    GoalDel(i) {
+        if (!IsInteger(i) || i < 1 || i > this.goals.Length)
+            return 0
+        this.goals.RemoveAt(Integer(i))
+        this.GoalsSave()
+        return 1
+    }
+
+    GoalsSave() => IniWrite(GoalsStr(this.goals), this.ini, "Nexus", "goals")
+
+    GoalProgress(g) => (g.type = "tier") ? this.bpTier : g.got
+
+    ; Marks goals that are reached: sound, overlay note, Discord. Saves the list.
+    GoalsCheck() {
+        for g in this.goals {
+            if (g.done || this.GoalProgress(g) < g.target)
+                continue
+            g.done := 1
+            this.Cue("goal", true)
+            this.ovNote := "Goal reached  ·  " GoalLabel(g), this.ovNoteUntil := A_TickCount + 8000
+            try this.wnd.toast("Goal reached · " GoalLabel(g))
+            if (this.dcUrl != "" && this.dcGoal)
+                this.DcSend("Goal reached: **" GoalLabel(g) "**")
+        }
+        this.GoalsSave()
+        try this.wnd.onGoals()
+    }
+
+    ; Goals for Home: label <tab> progress <tab> target <tab> done (1 / 0) <tab> type
+    GoalList() {
+        out := ""
+        for g in this.goals
+            out .= GoalLabel(g) "`t" this.GoalProgress(g) "`t" g.target "`t" g.done "`t" g.type "`n"
+        return RTrim(out, "`n")
+    }
+
+    ; This session for the planner: rounds <tab> gold <tab> exp <tab> gems <tab> bp xp <tab> minutes
+    SessionTotals() {
+        s := this.SessionSummary()
+        return IsObject(s) ? s.rounds "`t" s.gold "`t" s.exp "`t" s.gems "`t" s.bpxp "`t" s.minutes : "0`t0`t0`t0`t0`t0"
+    }
+
+    ; The first goal not reached yet, for the status overlay ("" = none)
+    GoalLine() {
+        for g in this.goals
+            if !g.done
+                return "Goal  ·  " ShortNum(this.GoalProgress(g)) " / " ShortNum(g.target) "  " GoalUnit(g)
+        return ""
+    }
+
+    ; ----- Discord alerts: messages to your own webhook, one at a time -----
+    ; 1 = saved ("" clears it), 0 = not a Discord webhook link
+    SetWebhook(url) {
+        url := Trim(url)
+        if (url != "" && !WebhookOk(url))
+            return 0
+        this.dcUrl := url, this.dcQueue := []
+        IniWrite(url, this.ini, "Nexus", "dcUrl")
+        return 1
+    }
+
+    ; The webhook without its secret part, for the page ("" = none)
+    WebhookInfo() => (this.dcUrl = "") ? "" : RegExReplace(this.dcUrl, "^https://([^/]+)/api/webhooks/(\d+)/.*$", "$1 · webhook $2")
+
+    DcTest() {
+        if (this.dcUrl = "")
+            return 0
+        this.DcSend("Nexus is connected. The alerts you turned on in Settings > Alerts will show up here.")
+        return 1
+    }
+
+    ; img = a picture to attach ("" = text only). At most 10 wait in line.
+    DcSend(text, img := "") {
+        if (this.dcUrl = "" || this.dcQueue.Length >= 10)
+            return
+        this.dcQueue.Push({text: text, img: img})
+        if !this.dcBusy
+            this.DcNext()
+    }
+
+    DcNext() {
+        if !this.dcQueue.Length {
+            this.dcBusy := false
+            return
+        }
+        this.dcBusy := true
+        m := this.dcQueue.RemoveAt(1)
+        json := DiscordJson(m.text)
+        if (m.img != "" && FileExist(m.img) && FileGetSize(m.img) < 8000000)
+            body := DiscordMultipart(json, m.img, &ctype)
+        else
+            body := ByteArray([json]), ctype := "application/json"
+        NexusHttp(this.dcUrl, "", ObjBindMethod(this, "DcDone"), "POST", body, ctype)
+    }
+
+    DcDone(status, *) {
+        this.dcLast := status
+        if !(status = 200 || status = 204) {
+            this.ovNote := "Discord alert not sent" (status ? " (" status ")" : ""), this.ovNoteUntil := A_TickCount + 5000
+            try this.wnd.toast("Discord alert not sent" (status ? " (error " status ")" : " (no connection)"))
+        }
+        SetTimer(ObjBindMethod(this, "DcNext"), -1200)    ; a webhook takes a few messages a second
+    }
+
+    ; ----- Hide from screen capture (Windows 10 2004 or newer) -----
+    ApplyCapture() {
+        for g in [this.HasOwnProp("gui") ? this.gui : 0, this.HasOwnProp("ov") ? this.ov : 0, this.mov, this.upGui]
+            this.CaptureMark(g, true)
+    }
+
+    CaptureMark(g, always := false) {
+        if (IsObject(g) && (this.hideCap || always))
+            try DllCall("SetWindowDisplayAffinity", "Ptr", g.Hwnd, "UInt", this.hideCap ? 0x11 : 0)
+    }
+
+    ; Opens one of Nexus's folders in Explorer (drops | sounds)
+    OpenFolder(which) {
+        dir := (which = "sounds") ? A_ScriptDir "\Nexus Sounds" : this.rwDir "\Drops"
+        try DirCreate(dir)
+        try Run('explorer.exe "' dir '"')
         return 1
     }
 
@@ -1978,6 +2555,7 @@ class Nexus {
         }
         g.Show("Hide w" P(298) " h" P(y + 6))
         DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
+        this.CaptureMark(g)
         WinSetTransparent(fade ? 0 : 240, g)
         this.mov := g
         WinGetPos(, , &ow, &oh, g)
@@ -2077,6 +2655,7 @@ class Nexus {
         Btn(218, 164, "Remind me later", "2A2740", "F2F0FF", "later")
         g.Show("Hide w" P(400) " h" P(134))
         DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 33, "Int*", 2, "UInt", 4)
+        this.CaptureMark(g)
         WinSetTransparent(0, g)
         this.upGui := g
         xy := this.UpdateXY(P(400))
@@ -2254,8 +2833,8 @@ class Nexus {
     }
 
     ; Line 1: state. Then session totals (id <tab> rarity <tab> count <tab> name),
-    ; then the round log: "R" lines (time, title, tick, round ms), each followed
-    ; by its "W" rewards. (Older copies of Nexus skip the R / W lines.)
+    ; then the round log: "R" lines (time, title, tick, round ms, map, difficulty),
+    ; each followed by its "W" rewards. (Older copies of Nexus skip the R / W lines.)
     SaveResume() {
         this.LogPending()
         s := A_TickCount "|" (this.macroOn ? 1 : 0) "|" (this.visible ? 1 : 0) "|" this.rounds "|" this.sessionStart "|" (this.chatting ? 1 : 0) "|" this.trackStart
@@ -2263,6 +2842,7 @@ class Nexus {
             s .= "`n" e.id "`t" e.rarity "`t" e.count "`t" e.name
         for rd in this.roundLog {
             s .= "`nR`t" rd.time "`t" rd.title "`t" (rd.HasOwnProp("tick") ? rd.tick : 0) "`t" (rd.HasOwnProp("dur") ? rd.dur : 0)
+                . "`t" (rd.HasOwnProp("map") ? rd.map : "") "`t" (rd.HasOwnProp("diff") ? rd.diff : "")
             for r in rd.rewards
                 s .= "`nW`t" r.id "`t" r.rarity "`t" r.count "`t" (r.HasOwnProp("name") ? r.name : "")
         }
@@ -2297,7 +2877,8 @@ class Nexus {
                 ; logged: it was saved before the reload
                 rd := {time: p[2], title: p[3], rewards: [], logged: true
                     , tick: (p.Length >= 4 && IsInteger(p[4])) ? Integer(p[4]) : 0
-                    , dur: (p.Length >= 5 && IsInteger(p[5])) ? Integer(p[5]) : 0}
+                    , dur: (p.Length >= 5 && IsInteger(p[5])) ? Integer(p[5]) : 0
+                    , map: (p.Length >= 6) ? GameMapName(p[6]) : "", diff: (p.Length >= 7) ? GameDiffName(p[7]) : ""}
                 this.roundLog.Push(rd)
                 continue
             }
@@ -2428,17 +3009,23 @@ class Nexus {
 ; Downloads a URL without blocking Nexus: the request runs in the background
 ; and is looked at every 200 ms (given up after 30 s). Then done(status, text)
 ; runs: status 0 = failed. With saveTo, the bytes go to that file (text "").
+; POST sends body (a byte array from ByteArray) with the content type ctype.
 class NexusHttp {
-    __New(url, saveTo, done) {
+    __New(url, saveTo, done, method := "GET", body := "", ctype := "") {
         this.saveTo := saveTo, this.done := done, this.start := A_TickCount
         this.fn := ObjBindMethod(this, "Poll")
         try {
             this.req := ComObject("WinHttp.WinHttpRequest.5.1")
-            this.req.Open("GET", url, true)
+            this.req.Open(method, url, true)
             this.req.SetRequestHeader("User-Agent", "Nexus-macro")
             if InStr(url, "//api.github.com/")
                 this.req.SetRequestHeader("Accept", "application/vnd.github+json")
-            this.req.Send()
+            if (ctype != "")
+                this.req.SetRequestHeader("Content-Type", ctype)
+            if (method = "GET")
+                this.req.Send()
+            else
+                this.req.Send(body)
         } catch {
             this.req := 0, this.fn := 0
             SetTimer(() => done(0, ""), -1)
@@ -2547,6 +3134,33 @@ class NexusBridge {
     GhCheck() => this.app.GhCheck(true)
     GhState() => this.app.gh.state
     Repo() => NexusRepo
+    ; map <tab> difficulty <tab> map key <tab> difficulty key
+    Where() => this.app.curMap "`t" this.app.curDiff "`t" this.app.mapKey "`t" this.app.diffKey
+    SetWhere(kind, name) => this.app.SetWhere(kind = "map" ? "map" : "diff", String(name))
+    GoalList() => this.app.GoalList()
+    GoalAdd(type, target, perk) {
+        ok := this.app.GoalAdd(String(type), String(target), String(perk))
+        if ok
+            this.app.GoalsCheck()
+        return ok
+    }
+    GoalDel(i) => this.app.GoalDel(IsInteger(i) ? Integer(i) : 0)
+    SessionRows() => this.app.SessionRows()
+    SessionTotals() => this.app.SessionTotals()
+    SetWebhook(url) => this.app.SetWebhook(String(url))
+    WebhookInfo() => this.app.WebhookInfo()
+    DcTest() => this.app.DcTest()
+    SoundList() => this.app.SoundList()
+    SoundPick(cue) {
+        SetTimer(ObjBindMethod(this.app, "SoundPick", String(cue)), -1)   ; the file dialog waits for you
+        return 1
+    }
+    SoundReset(cue) => this.app.SoundReset(String(cue))
+    SoundTest(cue) {
+        this.app.Cue(String(cue), true)
+        return 1
+    }
+    OpenFolder(which) => this.app.OpenFolder(String(which))
 }
 
 NumOr(v, def) => IsNumber(v) ? Integer(v) : def
@@ -2792,6 +3406,206 @@ ListHas(arr, v) {
     return false
 }
 
+HistoryColumns() => ["Time", "Result", "Item", "Type", "Rarity", "Count", "Map", "Difficulty"]
+
+SessionColumns() => ["Start", "End", "Minutes", "Rounds", "Gold", "EXP", "Gems", "BP XP", "Legendary + mythic", "Best drop", "Where"]
+
+; Epoch milliseconds (EpochMs) as local "yyyy-MM-dd HH:mm:ss"
+EpochLocal(ms) {
+    t := DateAdd("19700101000000", ms // 1000, "Seconds")
+    off := Round(DateDiff(A_Now, A_NowUTC, "Minutes") / 15) * 15
+    return FormatTime(DateAdd(t, off, "Minutes"), "yyyy-MM-dd HH:mm:ss")
+}
+
+; "150k", "1.5m", "2,000,000" -> a whole number (0 = not a number)
+ParseAmount(s) {
+    s := StrLower(RegExReplace(Trim(s), "[,\s_]"))
+    if !RegExMatch(s, "^(\d{1,13}(?:\.\d+)?)([kmb]?)$", &m)
+        return 0
+    return Round(Float(m[1]) * ((m[2] = "k") ? 1000 : (m[2] = "m") ? 1000000 : (m[2] = "b") ? 1000000000 : 1))
+}
+
+; 950, 1.5k, 82k, 1.25M
+ShortNum(n) {
+    n := Round(n)
+    if (n >= 1000000)
+        return RTrim(RTrim(Format("{:.2f}", n / 1000000), "0"), ".") "M"
+    if (n >= 10000)
+        return Round(n / 1000) "k"
+    if (n >= 1000)
+        return RTrim(RTrim(Format("{:.1f}", n / 1000), "0"), ".") "k"
+    return String(n)
+}
+
+DurText(m) => (m >= 60) ? (m // 60) "h " Format("{:02}", Mod(m, 60)) "m" : m " min"
+
+; Goals in the ini: "type:target:got:done:perk|..." (at most 3)
+GoalsParse(s) {
+    out := []
+    for part in StrSplit(s, "|") {
+        p := StrSplit(part, ":")
+        if (p.Length < 4 || !RegExMatch(p[1], "^(gold|exp|gems|bpxp|rounds|tier|perk)$") || !IsInteger(p[2]) || !IsInteger(p[3]))
+            continue
+        perk := (p.Length >= 5) ? GamePerkName(p[5]) : ""
+        if (p[1] = "perk" && perk = "")
+            continue
+        out.Push({type: p[1], target: Max(1, Integer(p[2])), got: Max(0, Integer(p[3])), done: (p[4] = "1") ? 1 : 0, perk: perk})
+        if (out.Length >= 3)
+            break
+    }
+    return out
+}
+
+GoalsStr(goals) {
+    s := ""
+    for g in goals
+        s .= (s = "" ? "" : "|") g.type ":" g.target ":" g.got ":" g.done ":" g.perk
+    return s
+}
+
+GoalUnit(g) => (g.type = "gold") ? "gold" : (g.type = "exp") ? "EXP" : (g.type = "gems") ? "gems" : (g.type = "bpxp") ? "BP XP" : (g.type = "rounds") ? "rounds" : (g.type = "tier") ? "tier" : g.perk
+
+GoalLabel(g) => (g.type = "perk") ? "Get " g.perk : (g.type = "tier") ? "Battle pass tier " g.target : NumFmt(g.target) " " GoalUnit(g)
+
+; The text of a session summary (Discord)
+SessionText(s) {
+    t := "Session ended: **" s.rounds (s.rounds = 1 ? " round" : " rounds") "** in " DurText(s.minutes)
+    t .= "`n" NumFmt(s.gold) " gold · " NumFmt(s.exp) " EXP · " NumFmt(s.gems) " gems · " NumFmt(s.bpxp) " BP XP"
+    if (s.minutes >= 5)
+        t .= " · " ShortNum(s.gold * 60 / s.minutes) " gold/h"
+    if (s.best != "")
+        t .= "`nBest drop: " s.best
+    if (s.where != "")
+        t .= "`nMostly " s.where
+    return t
+}
+
+; ----- Discord webhooks -----
+WebhookOk(url) => RegExMatch(url, "D)^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d{5,25}/[A-Za-z0-9_\-]{20,100}$")
+
+; Text as a JSON string; anything outside plain ASCII as \u escapes
+JsonStr(s) {
+    out := '"'
+    Loop Parse, s {
+        c := Ord(A_LoopField)
+        if (c = 34)
+            out .= '\"'
+        else if (c = 92)
+            out .= '\\'
+        else if (c = 10)
+            out .= '\n'
+        else if (c < 32)
+            continue
+        else if (c > 126)
+            out .= Format("\u{:04x}", c)
+        else
+            out .= A_LoopField
+    }
+    return out '"'
+}
+
+; The message as Discord's webhook JSON; mentions in it never ping anyone
+DiscordJson(text) => '{"username":"Nexus","content":' JsonStr(SubStr(text, 1, 1900)) ',"allowed_mentions":{"parse":[]}}'
+
+; A message with a picture attached (multipart/form-data)
+DiscordMultipart(json, img, &ctype) {
+    b := "NexusPart" A_TickCount Random(1000, 9999)
+    ctype := "multipart/form-data; boundary=" b
+    SplitPath(img, &fn, , &ext)
+    fn := RegExReplace(fn, "[^A-Za-z0-9 ._\-]")
+    mime := (StrLower(ext) = "png") ? "image/png" : "image/jpeg"
+    return ByteArray(["--" b '`r`nContent-Disposition: form-data; name="payload_json"`r`nContent-Type: application/json`r`n`r`n' json "`r`n"
+        . "--" b '`r`nContent-Disposition: form-data; name="files[0]"; filename="' fn '"`r`nContent-Type: ' mime "`r`n`r`n"
+        , {file: img}, "`r`n--" b "--`r`n"])
+}
+
+; Sends a text message right away and waits (at most a few seconds): used on exit
+DiscordPostNow(url, text) {
+    req := ComObject("WinHttp.WinHttpRequest.5.1")
+    req.SetTimeouts(3000, 3000, 3000, 4000)
+    req.Open("POST", url, false)
+    req.SetRequestHeader("User-Agent", "Nexus-macro")
+    req.SetRequestHeader("Content-Type", "application/json")
+    req.Send(ByteArray([DiscordJson(text)]))
+    return req.Status
+}
+
+; Strings (sent as UTF-8) and {file: path} pieces as one byte array (what WinHttp's Send takes)
+ByteArray(parts) {
+    bufs := [], total := 0
+    for p in parts {
+        if IsObject(p) {
+            f := FileOpen(p.file, "r"), n := f.Length, b := Buffer(Max(n, 1)), f.RawRead(b, n), f.Close()
+        } else {
+            n := StrPut(p, "UTF-8") - 1, b := Buffer(n + 1), StrPut(p, b, "UTF-8")
+        }
+        bufs.Push([b, n]), total += n
+    }
+    arr := ComObjArray(0x11, Max(total, 1))
+    pv := 0
+    DllCall("oleaut32\SafeArrayAccessData", "Ptr", ComObjValue(arr), "Ptr*", &pv)
+    off := 0
+    for x in bufs
+        DllCall("RtlMoveMemory", "Ptr", pv + off, "Ptr", x[1], "Ptr", x[2]), off += x[2]
+    DllCall("oleaut32\SafeArrayUnaccessData", "Ptr", ComObjValue(arr))
+    return arr
+}
+
+; ----- Sound cues: [cue, label]; a file "Nexus Sounds\<cue>.wav|mp3" replaces the tone -----
+SoundCues() {
+    static list := [["on", "Macro started"], ["off", "Macro stopped"], ["tick", "Switch / map key"], ["chat", "Chat pause"]
+        , ["reward", "Rewards read"], ["rare", "Rare drop"], ["wish", "Wishlist drop"], ["goal", "Goal reached"], ["update", "Update ready"]]
+    return list
+}
+
+CustomSound(cue) {
+    for ext in ["wav", "mp3"]
+        if FileExist(p := A_ScriptDir "\Nexus Sounds\" cue "." ext)
+            return p
+    return ""
+}
+
+; Copies a 16-bit PCM WAV with its samples scaled by vol (0..1). False if it
+; isn't one or is too long to scale quickly (it then plays as it is).
+ScaleWav(src, dst, vol) {
+    try {
+        f := FileOpen(src, "r"), n := f.Length
+        if (n < 44 || n > 4 * 1024 * 1024) {
+            f.Close()
+            return false
+        }
+        buf := Buffer(n), f.RawRead(buf, n), f.Close()
+    } catch {
+        return false
+    }
+    if (StrGet(buf, 4, "CP0") != "RIFF" || StrGet(buf.Ptr + 8, 4, "CP0") != "WAVE")
+        return false
+    pos := 12, fmt := 0, bits := 0, dpos := 0, dlen := 0
+    while (pos + 8 <= n) {
+        id := StrGet(buf.Ptr + pos, 4, "CP0"), size := NumGet(buf, pos + 4, "UInt")
+        if (id == "fmt " && size >= 16)
+            fmt := NumGet(buf, pos + 8, "UShort"), bits := NumGet(buf, pos + 22, "UShort")
+        else if (id == "data" && !dpos)
+            dpos := pos + 8, dlen := Min(size, n - pos - 8)
+        pos += 8 + size + (size & 1)
+    }
+    if (!(fmt = 1 || fmt = 0xFFFE) || bits != 16 || !dpos || dlen > 2 * 1024 * 1024)
+        return false
+    if (vol < 0.999) {
+        p := buf.Ptr + dpos
+        Loop dlen // 2 {
+            o := (A_Index - 1) * 2
+            NumPut("Short", Round(NumGet(p, o, "Short") * vol), p, o)
+        }
+    }
+    try {
+        f := FileOpen(dst, "w"), f.RawWrite(buf, n), f.Close()
+    } catch {
+        return false
+    }
+    return true
+}
+
 ; Writes a short, soft tone (one or more notes) as a 16-bit mono WAV file
 WriteTone(path, notes, vol) {
     rate := 22050
@@ -2890,16 +3704,31 @@ DibScale(src, x, y, w, h, dw, dh) {
 DibPx(d, x, y) => NumGet(d.p, (y * d.w + x) * 4, "UInt") & 0xFFFFFF
 
 ; Saves part of a DIB as a PNG file (GDI+)
-DibSavePng(d, x, y, w, h, path) {
-    static clsid := 0
+DibSavePng(d, x, y, w, h, path) => DibSaveImage(d, x, y, w, h, path)
+
+; Saves part of a DIB as PNG or JPG (by the file's extension; JPG at quality 90)
+DibSaveImage(d, x, y, w, h, path) {
+    static png := 0, jpg := 0
     GdipStart()
-    if !clsid {
-        clsid := Buffer(16)
-        DllCall("ole32\CLSIDFromString", "WStr", "{557CF406-1A04-11D3-9A73-0000F81EF32E}", "Ptr", clsid)
+    if !png {
+        png := Buffer(16), jpg := Buffer(16)
+        DllCall("ole32\CLSIDFromString", "WStr", "{557CF406-1A04-11D3-9A73-0000F81EF32E}", "Ptr", png)
+        DllCall("ole32\CLSIDFromString", "WStr", "{557CF401-1A04-11D3-9A73-0000F81EF32E}", "Ptr", jpg)
+    }
+    isJpg := RegExMatch(path, "i)\.jpe?g$")
+    params := 0, q := Buffer(4)
+    if isJpg {
+        ; EncoderParameters: a count, then one EncoderParameter {GUID, count, type, value*}
+        o := A_PtrSize
+        params := Buffer(o + 24 + A_PtrSize, 0)
+        NumPut("UInt", 1, params, 0)
+        DllCall("ole32\CLSIDFromString", "WStr", "{1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB}", "Ptr", params.Ptr + o)   ; quality
+        NumPut("UInt", 90, q)
+        NumPut("UInt", 1, params, o + 16), NumPut("UInt", 4, params, o + 20), NumPut("Ptr", q.Ptr, params, o + 24)
     }
     pb := 0
     DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h, "Int", d.w * 4, "Int", 0x22009, "Ptr", d.p + (y * d.w + x) * 4, "Ptr*", &pb)
-    r := DllCall("gdiplus\GdipSaveImageToFile", "Ptr", pb, "WStr", path, "Ptr", clsid, "Ptr", 0)
+    r := DllCall("gdiplus\GdipSaveImageToFile", "Ptr", pb, "WStr", path, "Ptr", isJpg ? jpg : png, "Ptr", params ? params.Ptr : 0)
     DllCall("gdiplus\GdipDisposeImage", "Ptr", pb)
     return r = 0
 }
@@ -3314,13 +4143,49 @@ NameMatch(ocr, list, prefer := "") {
 ; Non-perk reward items Nexus learns from their tooltip: [name, type].
 ; Chest names as spelled in the game data (Rewards / Rates modules of the
 ; decompiled lobby, Dec 2026); "Gems" as its tooltip reads.
+; Memory Scroll: Items.luau (Rare, Type "Drop", "[REROLLS MEMORIES]" in Descriptions.luau);
+; its icon confirmed with a screenshot of the item (Dec 2026).
 GameItems() {
     static list := [
         ["Raider's Chest", "chest"],
         ["Emperor's Trove", "chest"],
+        ["Memory Scroll", "other"],
         ["Gems", "gems"]
     ]
     return list
+}
+
+; The game's spelling of a GameItems name ("" if it isn't one)
+GameItemName(n) {
+    n := Trim(n)
+    for p in GameItems()
+        if (p[1] = n)
+            return p[1]
+    return ""
+}
+
+; Maps with missions (Objectives.luau "Missions") and the difficulties
+; (Values.luau Difficulty_Gold_Gain), from the decompile (Dec 2026)
+GameMaps() {
+    static list := ["Shiganshina", "Trost", "Outskirts", "Forest", "Utgard", "Docks", "Stohess", "Chapel"]
+    return list
+}
+
+GameDiffs() {
+    static list := ["Easy", "Normal", "Hard", "Severe", "Aberrant", "Freedom"]
+    return list
+}
+
+; The game's spelling of a map / difficulty ("" if it isn't one)
+GameMapName(n) => ListPick(GameMaps(), n)
+GameDiffName(n) => ListPick(GameDiffs(), n)
+
+ListPick(list, n) {
+    n := Trim(n)
+    for v in list
+        if (v = n)
+            return v
+    return ""
 }
 
 ; Edit distance: how many letters to add, remove or change to turn a into b
@@ -3469,9 +4334,10 @@ RewardSeeds() {
         {id: 3, name: "Gold", type: "gold", sig: SigFromStr("25,25,25,24,24,24,35,35,35,68,67,66,36,36,34,24,24,24,33,32,31,148,145,138,154,149,136,150,143,119,42,38,27,71,68,51,134,123,90,122,111,75,130,106,48,73,58,26,40,41,24,75,49,13,127,102,37,86,59,19,39,37,20")},
         ; blue crystal; its tooltip reads "GEMS" (learned on a mission reward screen, Dec 2026)
         {id: 8, name: "Gems", type: "gems", sig: SigFromStr("24,24,24,23,23,23,23,23,23,23,23,24,45,49,51,23,23,23,21,21,21,24,24,28,73,94,131,84,120,145,28,29,30,23,21,24,54,93,113,103,152,174,73,115,160,31,31,35,29,24,34,94,134,170,96,145,172,50,75,134,34,28,41")},
-        ; brown / red rolled icon learned on a reward screen (Dec 2026), named Raider's Chest by
-        ; comparing it with a screenshot of the item (not yet confirmed by a tooltip read)
-        {id: 9, name: "Raider's Chest", type: "chest", sig: SigFromStr("24,24,24,23,23,23,23,23,23,24,23,23,32,32,30,31,30,27,21,21,21,22,22,22,23,23,22,99,87,65,39,32,24,21,21,24,22,22,25,76,54,42,41,33,27,21,21,24,25,28,36,96,87,71,42,36,35,23,25,34,22,25,34")},
+        ; brown / red rolled scroll learned on a reward screen (Dec 2026): a Memory Scroll,
+        ; confirmed by a screenshot of the item. Up to 1.5 it was wrongly named Raider's
+        ; Chest ("was"); the raid chests are learned from their tooltips instead.
+        {id: 9, name: "Memory Scroll", type: "other", was: "Raider's Chest", sig:SigFromStr("24,24,24,23,23,23,23,23,23,24,23,23,32,32,30,31,30,27,21,21,21,22,22,22,23,23,22,99,87,65,39,32,24,21,21,24,22,22,25,76,54,42,41,33,27,21,21,24,25,28,36,96,87,71,42,36,35,23,25,34,22,25,34")},
         ; perk icons (one per rarity); the perk's own name comes from its tooltip
         {id: 4, name: "Common Perk", type: "perk", sig: SigFromStr("24,24,24,23,23,23,23,23,23,22,22,22,23,23,23,23,23,23,21,21,21,21,21,21,55,55,55,21,21,21,21,21,21,22,22,22,63,63,63,120,120,121,80,81,81,22,22,22,33,33,33,93,93,94,82,82,83,87,87,88,36,36,36")},
         {id: 5, name: "Rare Perk", type: "perk", sig: SigFromStr("24,24,24,23,23,23,23,23,23,24,25,26,23,23,23,23,23,23,21,21,21,30,31,31,55,79,91,26,26,27,21,21,21,30,35,39,65,90,105,49,92,114,51,80,96,21,24,28,22,25,34,52,60,67,68,99,114,41,48,56,22,25,34")},
@@ -3509,7 +4375,7 @@ NexusPage() {
         . NexusCSS()
         . "</style></head><body scroll='no'>"
         . NexusBody()
-        . "<script>" . NexusJS1() . "`n" . NexusJS2() . "</script></body></html>"
+        . "<script>" . NexusData() . "`n" . NexusJS1() . "`n" . NexusJS2() . "`n" . NexusJS3() . "</script></body></html>"
 }
 
 ; ===================== INTERFACE: CSS =====================
@@ -3532,10 +4398,10 @@ body{font-family:'Segoe UI',Tahoma,sans-serif;font-size:13px;-ms-user-select:non
 .winbtn.close:hover{background:#e81123;color:#fff}
 .side{position:absolute;left:0;top:46px;width:196px;bottom:0;padding:16px 12px;transition:background-color .4s,border-color .4s}
 .navlist{position:relative}
-.nav{position:relative;height:40px;line-height:40px;padding-left:14px;margin-bottom:6px;border-radius:10px;font-size:13px;font-weight:600;transition:background-color .25s,color .25s,padding-left .3s}
+.nav{position:relative;height:36px;line-height:36px;padding-left:14px;margin-bottom:5px;border-radius:10px;font-size:13px;font-weight:600;transition:background-color .25s,color .25s,padding-left .3s}
 .nav .ico{display:inline-block;width:28px;font-size:15px;vertical-align:-2px;transition:color .25s}
 .nav.active{padding-left:20px}
-.indicator{position:absolute;left:-12px;top:11px;width:4px;height:18px;border-radius:0 4px 4px 0;transition:top .4s cubic-bezier(.2,.9,.2,1),background-color .4s}
+.indicator{position:absolute;left:-12px;top:9px;width:4px;height:18px;border-radius:0 4px 4px 0;transition:top .4s cubic-bezier(.2,.9,.2,1),background-color .4s}
 .sidefoot{position:absolute;left:12px;right:12px;bottom:16px}
 .pill{display:flex;align-items:center;padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;margin-bottom:10px}
 .dot{width:8px;height:8px;border-radius:50%;margin-right:9px;background:#6b7280;transition:background-color .3s,box-shadow .3s}
@@ -3667,6 +4533,48 @@ input[type=range]::-ms-tooltip{display:none}
 .hrow span.hr{width:128px;text-align:left;padding-left:8px;text-overflow:ellipsis}
 .hrow span.hg{flex:1;width:auto;text-align:left;padding:0 8px;text-overflow:ellipsis}
 .hhead{font-size:10px;letter-spacing:1px;font-weight:700;text-transform:uppercase}
+.hfilt .hsel{width:137px;margin-right:9px}
+.hfilt .hsel:last-child{margin-right:0}
+.wsel{width:122px;margin-left:8px}
+.gsel{width:126px;margin-right:8px}
+.gin{width:104px}
+.gperk{width:172px;display:none}
+.goal{padding:9px 0}
+.ghead{display:flex;align-items:center}
+.ghead .grow{flex:1;padding-right:10px}
+.gnum{font-size:12px;font-weight:700;white-space:nowrap}
+.psel{width:120px;margin-left:8px}
+.pchip.sel{border-width:2px}
+.pline{font-size:12.5px;line-height:1.5;margin-top:5px}
+.seg .qopt{position:relative;width:92px;height:32px;line-height:32px;text-align:center;font-weight:600;font-size:12.5px;transition:color .3s}
+.seg .copt{position:relative;width:64px;height:32px;line-height:32px;text-align:center;font-weight:600;font-size:12.5px;transition:color .3s}
+.qsub{display:none}
+.qsub.show{display:block}
+.chartbox{position:relative;margin-top:10px;height:170px}
+#hChart{display:block;width:580px;height:170px}
+.ctip{position:absolute;top:0;left:0;padding:6px 10px;border-radius:8px;font-size:12px;font-weight:600;white-space:nowrap;pointer-events:none;opacity:0;transition:opacity .15s}
+.ctip.show{opacity:1}
+#hRar{margin-top:8px}
+.rbar{display:flex;align-items:center;padding:5px 0;font-size:12px}
+.rbar .rl{width:92px;font-weight:600}
+.rbar .rt{flex:1;height:8px;border-radius:4px;overflow:hidden}
+.rbar .rf{height:8px;border-radius:0 4px 4px 0}
+.rbar .rn{width:74px;text-align:right;font-weight:700}
+.wk{margin-top:12px}
+.wkh{display:flex;align-items:center;font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;padding-bottom:4px}
+.wkh .grow{flex:1}
+.qrow{display:flex;align-items:center;padding:7px 0;font-size:12.5px}
+.qrow .qc{width:24px;font-size:15px}
+.qrow .qt{flex:1;padding-right:10px}
+.qrow .qx{width:76px;text-align:right;font-weight:700;font-size:12px}
+.qrow.done .qt{text-decoration:line-through}
+.qrow.shut{opacity:.55}
+.twrap{max-height:300px;overflow-y:auto;margin-top:8px;padding-right:6px}
+.trow{display:flex;padding:6px 0;font-size:12px}
+.trow span{flex:1;padding-right:8px}
+.trow span.tn{flex:none;width:70px;font-weight:700}
+.trow.got{opacity:.5}
+.dtag{display:inline-block;margin-left:6px;font-size:9.5px;font-weight:700;letter-spacing:1px;padding:1px 6px;border-radius:8px;vertical-align:1px}
 .noanim *{transition:none!important;animation:none!important}
     )"
 }
@@ -3692,6 +4600,7 @@ NexusBody() {
 <div class='nav' data-page='missions'><i class='ico'>&#xE7C1;</i>Missions</div>
 <div class='nav' data-page='perks'><i class='ico'>&#xE734;</i>Perks</div>
 <div class='nav' data-page='history'><i class='ico'>&#xE81C;</i>History</div>
+<div class='nav' data-page='planner'><i class='ico'>&#xE787;</i>Planner</div>
 <div class='nav' data-page='settings'><i class='ico'>&#xE713;</i>Settings</div>
 </div>
 <div class='sidefoot'>
@@ -3711,6 +4620,10 @@ NexusBody() {
 <div class='card'><div class='label'>Weather</div><div class='value' id='statWeather'>Rain</div></div>
 </div>
 <div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Playing</div><div class='desc'>Pick the map and difficulty you are on. Rounds saved from now on are tagged with them (History, By result, Discord). Nexus can't see them in the game, so change them when you switch.</div></div><select class='rsel wsel' id='wMap'></select><select class='rsel wsel' id='wDiff'></select></div>
+<div class='row' style='padding-bottom:0'><div class='grow'><div class='title'>Cycle keys</div><div class='desc'>Optional. One press moves to the next map or difficulty, with a tick and a note on the overlay. The key still reaches the game. Backspace removes a key.</div></div><span class='kbd' id='mapKeyLbl'>None</span><div class='btn ghost bindbtn' data-bind='mapk'>Map</div><span class='kbd' id='diffKeyLbl' style='margin-left:14px'>None</span><div class='btn ghost bindbtn' data-bind='diffk'>Difficulty</div></div>
+</div>
+<div class='card'>
 <div class='earnhead'><div class='label grow'>Earned during session</div><span class='desc' id='roundsTxt'>0 rounds</span><div class='btn ghost sm earnreset'>Reset</div></div>
 <div id='earnList'></div>
 </div>
@@ -3723,6 +4636,11 @@ NexusBody() {
 <div class='row' style='padding-top:0'><div class='grow'><div class='title'>Battle pass</div><div class='desc' id='bpDesc'>Not set up yet</div></div><span class='kbd' id='bpTierLbl'>Not set</span></div>
 <div class='bpbar'><div id='bpFill'></div></div>
 <div class='row' style='padding-bottom:0'><div class='grow desc'>Copy these from the battle pass screen in game: your tier and the two XP numbers (current / max). Nexus then adds the Battle Pass XP it reads after each round.</div><input type='text' class='txtin bpin' id='bpTier' maxlength='4' placeholder='Tier'><input type='text' class='txtin bpin' id='bpXp' maxlength='9' placeholder='XP'><input type='text' class='txtin bpin' id='bpMax' maxlength='9' placeholder='Max'><div class='btn ghost sm bpset'>Set</div></div>
+</div>
+<div class='card'>
+<div class='earnhead'><div class='label grow'>Goals</div><span class='desc' id='goalCount'>0 of 3</span></div>
+<div id='goalList'></div>
+<div class='row' style='padding-bottom:0'><div class='grow desc'>Counted from when you add it and shown on the status overlay. Reaching one plays a sound (and posts to Discord if that alert is on).</div><select class='rsel gsel' id='gType'></select><input type='text' class='txtin gin' id='gTarget' maxlength='14' placeholder='150k, 2m...'><select class='rsel gperk' id='gPerk'></select><div class='btn ghost sm gadd'>Add</div></div>
 </div>
 <div class='card'>
 <div class='title'>Hotkeys</div>
@@ -3795,18 +4713,53 @@ NexusBody() {
 </div>
 <div class='page' id='page-perks'>
 <div class='pagehead'><h2>Perks</h2><div class='chip'><span id='perkCount'>0 / 0 collected</span></div><div class='seg sm' id='perkSeg'><div class='glider' id='pglider'></div><div class='popt active' data-f='all'>All</div><div class='popt' data-f='miss'>Missing</div><div class='popt' data-f='wish'>Wishlist</div></div></div>
-<div class='card'><div class='row' style='padding:0'><div class='grow'><div class='title'>Wishlist alert</div><div class='desc'>Click a perk to put it on your wishlist (&#9733;) or take it off. When one drops, Nexus plays a sound and shows it on the status overlay as soon as its name is read on the reward screen.</div></div><div class='toggle' data-key='wishAlert'><div class='knob'></div></div></div></div>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Wishlist alert</div><div class='desc'>When a perk on your wishlist (&#9733;) drops, Nexus plays a sound and shows it on the status overlay as soon as its name is read on the reward screen.</div></div><div class='toggle' data-key='wishAlert'><div class='knob'></div></div></div>
+<div class='row' style='padding-bottom:0'><div class='grow'><div class='title'>Perk details</div><div class='desc'>Click a perk to see what it does at the level picked here (K is level 0, A is 10) and to add it to your wishlist. Values are for blades, from the game's perk table.</div></div><select class='rsel psel' id='pType'></select><select class='rsel psel' id='pLvl'></select></div>
+</div>
 <div id='perkGroups'></div>
 </div>
 <div class='page' id='page-history'>
 <div class='pagehead'><h2>History</h2><div class='btn ghost sm histload'>Refresh</div><div class='btn ghost sm openhist'>Open CSV</div></div>
-<div class='card'><div class='hfilt'><select class='rsel hsel' id='hDay'></select><select class='rsel hsel' id='hRes'></select><input type='text' class='txtin' id='hItem' maxlength='30' placeholder='Item name contains...'></div><div class='desc' id='hNote' style='margin-top:8px'></div></div>
+<div class='card'><div class='hfilt'><select class='rsel hsel' id='hDay'></select><select class='rsel hsel' id='hRes'></select><select class='rsel hsel' id='hMap'></select><select class='rsel hsel' id='hDiff'></select></div><div class='hfilt' style='margin-top:8px'><input type='text' class='txtin' id='hItem' maxlength='30' placeholder='Item name contains...'></div><div class='desc' id='hNote' style='margin-top:8px'></div></div>
+<div class='card'><div class='chead'><div class='grow'><div class='title'>Last 14 days</div><div class='desc'>Per day, with the filters above except the day. Daily totals below has the numbers.</div></div><div class='seg sm' id='chartSeg'><div class='glider' id='cglider'></div><div class='copt active' data-m='gold'>Gold</div><div class='copt' data-m='exp'>EXP</div><div class='copt' data-m='bpxp'>BP XP</div><div class='copt' data-m='rounds'>Rounds</div></div></div><div class='chartbox'><canvas id='hChart' width='580' height='170'></canvas><div class='ctip' id='hTip'></div></div></div>
+<div class='card'><div class='title'>Drops by rarity</div><div class='desc'>Items and perks in the rows that match the filters (gold, gems, EXP, BP XP and chests left out)</div><div id='hRar'></div></div>
 <div class='card'><div class='title'>Daily totals</div><div class='htab' id='hDays'></div></div>
+<div class='card'><div class='title'>Sessions</div><div class='desc'>Saved to sessions.csv when you click Reset on Home or close Nexus. A restart for an update keeps the session going.</div><div class='htab' id='hSess'></div></div>
 <div class='card'><div class='title' id='hRowsTitle'>Rows</div><div class='htab' id='hRows'></div></div>
+</div>
+<div class='page' id='page-planner'>
+<div class='pagehead'><h2>Planner</h2>
+<div class='seg' id='qseg'><div class='glider' id='qglider'></div><div class='qopt active' data-q='bp'>Battle pass</div><div class='qopt' data-q='sk'>Skills</div><div class='qopt' data-q='dr'>Drops</div></div>
+</div>
+<div class='qsub show' id='q-bp'>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title' id='bpSeason'>Season</div><div class='desc' id='bpPlan'></div></div><select class='rsel psel' id='qDiff'></select><input type='text' class='txtin bpin' id='qPrest' maxlength='3' placeholder='Prestige'></div>
+<div class='desc' id='bpPlanNote'></div>
+</div>
+<div class='card'><div class='title'>Weekly quests</div><div class='desc'>A new week opens every Monday. Click a quest when you finish it: Nexus can't see quest progress. Each one gives 1,000 BP XP. Your number for a quest is in the range shown (the game's minimum and maximum).</div><div id='bpWeeks'></div></div>
+<div class='card'><div class='title'>Tier rewards</div><div class='desc' id='bpTierDesc'></div><div class='twrap' id='bpTiers'></div></div>
+</div>
+<div class='qsub' id='q-sk'>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Skill gold</div><div class='desc'>Each skill you unlock makes the next one cost more: 1,850 gold times 1.063 for every skill you already have (from the game's skill code).</div></div><select class='rsel psel' id='skDiff'></select></div>
+<div class='row'><div class='grow desc'>Skills you have unlocked</div><input type='text' class='txtin bpin' id='skHave' maxlength='3' placeholder='0'></div>
+<div class='row'><div class='grow desc'>Skills you want to buy (up to 30)</div><input type='text' class='txtin bpin' id='skWant' maxlength='2' placeholder='1'></div>
+<div class='row' style='padding-bottom:0'><div class='grow desc'>Gold you have (optional, like 250k)</div><input type='text' class='txtin bpin' id='skGold' maxlength='12' placeholder='0'></div>
+</div>
+<div class='card'><div class='title' id='skTotal'>Cost</div><div class='desc' id='skRounds'></div><div class='htab' id='skList'></div></div>
+</div>
+<div class='qsub' id='q-dr'>
+<div class='card'>
+<div class='row' style='padding:0'><div class='grow'><div class='title'>Drop chances</div><div class='desc'>From the game's drop tables. Luck is your luck multiplier (1 = no boost); items marked luck are scaled by it.</div></div><select class='rsel psel' id='dMap'></select><select class='rsel psel' id='dDiff'></select><input type='text' class='txtin bpin' id='dLuck' maxlength='5' placeholder='Luck'></div>
+</div>
+<div class='card'><div class='title' id='dTitle'>Missions</div><div class='htab' id='dList'></div></div>
+<div class='card'><div class='row' style='padding:0'><div class='grow'><div class='title'>Raid chests</div><div class='desc'>Raider's Chest (free) and Emperor's Trove (premium). The game's weights as percent; items marked luck are scaled by your luck first.</div></div><select class='rsel psel' id='dRaid'></select><select class='rsel psel' id='dRDiff'></select></div><div class='htab' id='dRaidList'></div></div>
+</div>
 </div>
 <div class='page' id='page-settings'>
 <div class='pagehead'><h2>Settings</h2>
-<div class='seg' id='seg'><div class='glider' id='glider'></div><div class='opt active' data-sub='theme'>Themes</div><div class='opt' data-sub='weather'>Weather</div><div class='opt' data-sub='window'>Window</div><div class='opt' data-sub='macro'>Macro</div></div>
+<div class='seg' id='seg'><div class='glider' id='glider'></div><div class='opt active' data-sub='theme'>Themes</div><div class='opt' data-sub='weather'>Weather</div><div class='opt' data-sub='window'>Window</div><div class='opt' data-sub='macro'>Macro</div><div class='opt' data-sub='alerts'>Alerts</div></div>
 </div>
 <div class='sub show' id='sub-theme'>
 <div class='tiles' id='themeTiles'></div>
@@ -3837,6 +4790,7 @@ NexusBody() {
 <div class='row'><div class='grow'><div class='title'>Window opacity</div><div class='desc'>See the game through Nexus</div></div><span class='valtag' id='rOpacityVal'></span><input type='range' id='rOpacity' min='50' max='100' step='5'></div>
 <div class='row'><div class='grow'><div class='title'>Always on top</div><div class='desc'>Keep Nexus above the game window</div></div><div class='toggle' data-key='ontop'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Smooth animations</div><div class='desc'>Page slides, hover effects and fades</div></div><div class='toggle' data-key='anim'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Hide from screen capture</div><div class='desc'>Nexus and its overlays don't show in screenshots, recordings, OBS or Discord screen share. You still see them. Needs Windows 10 (2004) or newer.</div></div><div class='toggle' data-key='hideCap'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Show / hide key</div><div class='desc'>Click Change, then press a key. Esc cancels.</div></div><span class='kbd' id='bindKey'>RShift</span><div class='btn ghost bindbtn' data-bind='toggle'>Change</div></div>
 <div class='row'><div class='grow'><div class='title'>Update alerts</div><div class='desc'>When this Nexus file gets a new version, asks if you want it now. Yes restarts Nexus in a second and keeps your settings and session.</div></div><div class='toggle' data-key='autoUpdate'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>GitHub updates</div><div class='desc'>Looks for a newer release on github.com/<span id='ghRepo'>?</span> at start and every 6 hours, and asks before installing it. The old file is kept in the Nexus Backups folder.</div></div><div class='toggle' data-key='ghUpdate'><div class='knob'></div></div></div>
@@ -3844,6 +4798,24 @@ NexusBody() {
 </div>
 <div class='card'>
 <div class='row'><div class='grow'><div class='title'>Reset settings</div><div class='desc'>Go back to the default theme, weather and window options</div></div><div class='btn ghost resetbtn'>Reset</div></div>
+</div>
+</div>
+<div class='sub' id='sub-alerts'>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Discord webhook</div><div class='desc'>Paste a webhook link from your own server (Server Settings, Integrations, Webhooks, Copy Webhook URL). Nexus only posts to it.</div></div><input type='text' class='txtin' id='dcIn' placeholder='https://discord.com/api/webhooks/...'><div class='btn ghost sm dcsave'>Save</div></div>
+<div class='row'><div class='grow'><div class='title' id='dcInfo'>No webhook set</div><div class='desc'>The link is kept in Nexus Settings.ini. Anyone with it can post to that channel, so don't share it.</div></div><div class='btn ghost sm dctest'>Test</div><div class='btn ghost sm dcdel'>Remove</div></div>
+<div class='row'><div class='grow'><div class='title'>Rare drops</div><div class='desc'>Legendary and mythic items and perks</div></div><div class='toggle' data-key='dcRare'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Wishlist drops</div><div class='desc'>A perk on your wishlist</div></div><div class='toggle' data-key='dcWish'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Goals reached</div><div class='desc'>The goals on Home</div></div><div class='toggle' data-key='dcGoal'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Session summary</div><div class='desc'>Rounds, gold, EXP, gems, BP XP and the best drop, when you click Reset on Home or close Nexus</div></div><div class='toggle' data-key='dcSession'><div class='knob'></div></div></div>
+<div class='row' style='padding-bottom:0'><div class='grow'><div class='title'>Attach the screenshot</div><div class='desc'>Rare and wishlist drop alerts come with a picture of the reward screen</div></div><div class='toggle' data-key='dcShot'><div class='knob'></div></div></div>
+</div>
+<div class='card'>
+<div class='row' style='padding:0'><div class='grow'><div class='title'>Drop screenshots</div><div class='desc'>When a legendary, mythic or wishlist item drops, saves a JPG of the game window to the Drops folder in Nexus Rewards.</div></div><div class='btn ghost sm openfolder' data-f='drops' style='margin:0 12px 0 0'>Open</div><div class='toggle' data-key='shotOn'><div class='knob'></div></div></div>
+</div>
+<div class='card'>
+<div class='chead'><div class='grow'><div class='title'>Sounds</div><div class='desc'>Use your own WAV or MP3 for any sound. Choose copies it to the Nexus Sounds folder next to Nexus (you can also drop files there named like rare.wav). 16-bit WAVs follow the volume slider.</div></div><div class='btn ghost sm openfolder' data-f='sounds'>Open folder</div></div>
+<div id='sndList'></div>
 </div>
 </div>
 </div>
@@ -3859,15 +4831,15 @@ NexusJS1() {
     (
 window.onerror=function(m,u,l){try{toast('UI error: '+m+' (line '+l+')');}catch(x){}return true;};
 var ahk=null,S={},T=null,FX='255,255,255',RAINC='185,205,255',binding=false,toastT=0;
-var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:'q',hookRightKey:'e',ghUpdate:1,wishAlert:1};
-var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:1,hookRightKey:1,ghUpdate:1,wishAlert:1};
+var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:'q',hookRightKey:'e',ghUpdate:1,wishAlert:1,hideCap:0,shotOn:1,dcRare:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:'',prestige:0};
+var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:1,hookRightKey:1,ghUpdate:1,wishAlert:1,shotOn:1,dcRare:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:1,prestige:1};
 var RAR=[['common','Common','#9CA3AF'],['uncommon','Uncommon','#5EC54F'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D']];
 var ITYPES=[['gold','Gold'],['gems','Gems'],['exp','EXP'],['bpxp','BP XP'],['perk','Perk'],['chest','Chest'],['artifact','Artifact'],['serum','Serum'],['other','Other']];
 var TCOL={gold:'#F5C542',gems:'#7DD3FC',exp:'#C4B5FD',bpxp:'#60A5FA'},lastItems=null;
 var TARGETS=[['q','Q · Left hook'],['e','E · Right hook'],['Space','Space · Boost'],['r','R · Reload'],['LButton','Left click · Slash'],['RButton','Right click · Hold'],['f','F · Block'],['LShift','Shift · Run'],['c','C · Slide'],['LAlt','Alt · Climb'],['b','B · Hook break'],['w','W · Swerve forward'],['a','A · Swerve left'],['s','S · Swerve back'],['d','D · Swerve right'],['1','1 · Skill 1'],['2','2 · Skill 2'],['3','3 · Skill 3'],['4','4 · Skill 4'],['5','5 · Skill 5'],['Tab','Tab · Menu']];
 var chatting=false,R=[],C=[],bindRow=-1;
 var HOOKS={left:['Left Hook','Q'],right:['Right Hook','E'],both:['Double Hook','Q + E']};
-var TOGGLES={ontop:'Always on top',anim:'Animations',robloxOnly:'Roblox only',chatPause:'Pause while chatting',overlay:'Status overlay',sounds:'Sound cues',missionTrack:'Track rewards',missionOverlay:'Mission overlay',autoHover:'Auto-read perk names',autoUpdate:'Update alerts',overlayKeys:'Held keys on overlay',rareAlert:'Rare drop sound',csvLog:'Save history',ghUpdate:'GitHub updates',wishAlert:'Wishlist alert'};
+var TOGGLES={ontop:'Always on top',anim:'Animations',robloxOnly:'Roblox only',chatPause:'Pause while chatting',overlay:'Status overlay',sounds:'Sound cues',missionTrack:'Track rewards',missionOverlay:'Mission overlay',autoHover:'Auto-read perk names',autoUpdate:'Update alerts',overlayKeys:'Held keys on overlay',rareAlert:'Rare drop sound',csvLog:'Save history',ghUpdate:'GitHub updates',wishAlert:'Wishlist alert',hideCap:'Hide from screen capture',shotOn:'Drop screenshots',dcRare:'Discord · rare drops',dcWish:'Discord · wishlist drops',dcGoal:'Discord · goals',dcSession:'Discord · session summary',dcShot:'Discord · screenshots'};
 var PRAR=[['common','Common','#9CA3AF'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D'],['divine','Divine','#F0ABFC']];
 var curPage='home',PF='all',HIST=[],histT=0,ghAsk=false;
 var macroOn=false,hooking=false;
@@ -3889,7 +4861,7 @@ rSpeed:['speed',function(v){return v+'%';}],
 rOpacity:['opacity',function(v){return v+'%';}],
 rVolume:['volume',function(v){return v+'%';}]
 };
-var PAGES=['home','odm','remap','profiles','missions','perks','history','settings'],SUBS=['theme','weather','window','macro'];
+var PAGES=['home','odm','remap','profiles','missions','perks','history','planner','settings'],SUBS=['theme','weather','window','macro','alerts'];
 function $(id){return document.getElementById(id);}
 function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt)e.textContent=txt;return e;}
 function rgba(h,a){var n=parseInt(h.slice(1),16);return 'rgba('+((n>>16)&255)+','+((n>>8)&255)+','+(n&255)+','+a+')';}
@@ -3946,7 +4918,13 @@ return 'html,body{background:'+t.bg+'}'
 +'.seg .popt{color:'+t.muted+'}.seg .popt.active{color:'+t.on+'}'
 +'.bpbar{background:'+track+'}.bpbar div{background:'+a+';background-image:linear-gradient(90deg,'+a+','+b+')}'
 +'.pchip.miss{color:'+t.muted+';border-color:'+line+';background:'+hov+'}'
-+'.hrow+.hrow{border-top:1px solid '+line+'}.hhead{color:'+t.muted+'}';
++'.hrow+.hrow{border-top:1px solid '+line+'}.hhead{color:'+t.muted+'}'
++'.goal+.goal,.qrow+.qrow,.trow+.trow{border-top:1px solid '+line+'}.goal{border-color:'+line+'}'
++'.seg .qopt,.seg .copt{color:'+t.muted+'}.seg .qopt.active,.seg .copt.active{color:'+t.on+'}'
++'.pchip.sel{border-color:'+a+'}'
++'.ctip{background:'+t.bg2+';border:1px solid '+line+';color:'+t.text+';box-shadow:0 6px 18px rgba(0,0,0,.3)}'
++'.rbar .rt{background:'+track+'}.wkh,.qrow .qc{color:'+t.muted+'}.qrow.done .qc{color:'+a+'}'
++'.trow.next{background:'+rgba(a,.10)+'}.dtag{background:'+rgba(a,.15)+';color:'+a+'}';
 }
 function applyTheme(name){
 if(!THEMES[name])name='midnight';
@@ -3981,16 +4959,17 @@ box.appendChild(tile);
 function showPage(id){
 var navs=document.querySelectorAll('.nav'),i,idx=0,on;
 for(i=0;i<navs.length;i++){on=navs[i].getAttribute('data-page')===id;setC(navs[i],'active',on);if(on)idx=i;}
-$('ind').style.top=(idx*46+11)+'px';
+$('ind').style.top=(idx*41+9)+'px';
 for(i=0;i<PAGES.length;i++)setC($('page-'+PAGES[i]),'show',PAGES[i]===id);
 curPage=id;
-if(id==='perks')renderPerks();else if(id==='history')loadHistory();
+if(id==='perks')renderPerks();else if(id==='history')loadHistory();else if(id==='planner')renderPlanner();
 }
 function showSub(id){
 var opts=document.querySelectorAll('#seg .opt'),i,idx=0,on;
 for(i=0;i<opts.length;i++){on=opts[i].getAttribute('data-sub')===id;setC(opts[i],'active',on);if(on)idx=i;}
 $('glider').style.left=(3+idx*92)+'px';
 for(i=0;i<SUBS.length;i++)setC($('sub-'+SUBS[i]),'show',SUBS[i]===id);
+if(id==='alerts')renderAlerts();
 }
 function setRange(id,v){var r=$(id);if(!r)return;r.value=v;$(id+'Val').textContent=RANGES[id][1](v);}
 function hookRange(id){
@@ -4011,6 +4990,7 @@ var tg=document.querySelectorAll('.toggle');
 for(var i=0;i<tg.length;i++){setC(tg[i],'on',!!S[tg[i].getAttribute('data-key')]);}
 applyAnim();setKeyLabels(S.toggleKey);syncSegs();syncHookUI();renderRemaps();renderChords();renderProfiles();
 syncMission();renderRarity();renderItems();renderEarned();renderTitles();renderBp();
+renderWhere();renderGoals();renderAlerts();
 }
 function lines(s){var o=[],a=String(s||'').split('\n'),i;for(i=0;i<a.length;i++){if(a[i])o.push(a[i].split('\t'));}return o;}
 function icon(src){var m;if(src){m=el('img');m.src=src;return m;}return el('span','noimg');}
@@ -4104,7 +5084,7 @@ row.appendChild(el('span','kbd',n+(n===1?' round':' rounds')));
 box.appendChild(row);
 }
 }
-function onRewards(){renderEarned();renderItems();renderTitles();renderBp();if(curPage==='perks')renderPerks();return 1;}
+function onRewards(){renderEarned();renderItems();renderTitles();renderBp();renderGoals();if(curPage==='perks')renderPerks();else if(curPage==='planner')renderPlanner();return 1;}
 function renderBp(){
 var f=[],t,x,m,got,r,avg,left,d,k;
 if(ahk){try{f=String(ahk.BpInfo()).split('\t');}catch(er){}}
@@ -4128,33 +5108,38 @@ for(i=0;i<os.length;i++){on=os[i].getAttribute('data-f')===f;setC(os[i],'active'
 $('pglider').style.left=(3+idx*64)+'px';renderPerks();
 }
 function renderPerks(){
-var box=$('perkGroups'),L=[],i,j,g,card,tt,chips,c,f,have,tot,got=0,list,on,col,msg;
+var box=$('perkGroups'),L=[],i,j,g,card,tt,chips,c,f,have,tot,got=0,list,on,col,msg,gp,sel=null,placed=false,shown=0;
 if(ahk){try{L=lines(ahk.PerkList());}catch(er){}}
 while(box.firstChild)box.removeChild(box.firstChild);
-for(i=0;i<L.length;i++){if(+L[i][2])got++;}
+for(i=0;i<L.length;i++){if(+L[i][2])got++;if(L[i][0]===PSEL)sel=L[i];}
+if(!sel)PSEL='';
 $('perkCount').textContent=got+' / '+L.length+' collected';
 for(g=0;g<PRAR.length;g++){
 list=[];have=0;tot=0;
 for(i=0;i<L.length;i++){
 f=L[i];if(f[1]!==PRAR[g][0])continue;tot++;if(+f[2])have++;
-if(PF==='miss'&&+f[2])continue;if(PF==='wish'&&f[4]!=='1')continue;list.push(f);
+if(PF==='miss'&&+f[2])continue;if(PF==='wish'&&f[4]!=='1')continue;
+if(PT){gp=GD.perks[f[0]];if(!gp||gp.t!==PT)continue;}
+list.push(f);
 }
 if(!list.length)continue;
-col=PRAR[g][2];card=el('div','card');
+shown++;col=PRAR[g][2];card=el('div','card');
 tt=el('div','title',PRAR[g][1]+' · '+have+' / '+tot);tt.style.color=col;card.appendChild(tt);
 chips=el('div','pchips');
 for(j=0;j<list.length;j++){
 f=list[j];on=+f[2]>0;
-c=el('span','pchip'+(on?'':' miss'),(f[4]==='1'?String.fromCharCode(0x2605)+' ':'')+f[0]);
+c=el('span','pchip'+(on?'':' miss')+(f[0]===PSEL?' sel':''),(f[4]==='1'?String.fromCharCode(0x2605)+' ':'')+f[0]);
 c.setAttribute('data-perk',f[0]);c.setAttribute('data-wish',f[4]);
-if(on){c.style.color=col;c.style.borderColor=rgba(col,.6);c.style.backgroundColor=rgba(col,.12);c.appendChild(el('span','pc',String.fromCharCode(0x00D7)+f[2]));c.title='First got '+f[3];}
+if(on){c.style.color=col;c.style.borderColor=rgba(col,f[0]===PSEL?1:.6);c.style.backgroundColor=rgba(col,.12);c.appendChild(el('span','pc',String.fromCharCode(0x00D7)+f[2]));c.title='First got '+f[3];}
 else c.title='Not got yet';
 chips.appendChild(c);
 }
 card.appendChild(chips);box.appendChild(card);
+if(sel&&sel[1]===PRAR[g][0]){box.appendChild(perkInfo(sel));placed=true;}
 }
-if(!box.firstChild){
-msg=!L.length?'The perk list could not be loaded.':(PF==='wish'?'Your wishlist is empty. Click a perk under All to add it.':'You have every perk.');
+if(sel&&!placed)box.insertBefore(perkInfo(sel),box.firstChild);
+if(!shown){
+msg=!L.length?'The perk list could not be loaded.':(PT?'No perks of this type here.':(PF==='wish'?'Your wishlist is empty. Click a perk under All, then Add to wishlist.':'You have every perk.'));
 box.appendChild(el('div','card desc',msg));
 }
 }
@@ -4165,16 +5150,20 @@ if(ok==1){renderPerks();toast((on?'On your wishlist · ':'Off your wishlist · '
 }
 function onPerks(){if(curPage==='perks')renderPerks();return 1;}
 function loadHistory(){
-var s='',days={},res={},i,d,ds=[],rs=[];
+var s='',days={},res={},maps={},dfs={},i,d,ds=[],rs=[],ms=[],fs=[];
 if(ahk){try{s=String(ahk.HistoryRows()||'');}catch(er){}}
 HIST=lines(s);
 for(i=0;i<HIST.length;i++){
+while(HIST[i].length<8)HIST[i].push('');
 d=HIST[i][0].slice(0,10);if(!days[d]){days[d]=1;ds.push(d);}
 if(!res[HIST[i][1]]){res[HIST[i][1]]=1;rs.push(HIST[i][1]);}
+if(HIST[i][6]&&!maps[HIST[i][6]]){maps[HIST[i][6]]=1;ms.push(HIST[i][6]);}
+if(HIST[i][7])dfs[HIST[i][7]]=1;
 }
-ds.sort();ds.reverse();rs.sort();
-fillSel('hDay','All days',ds);fillSel('hRes','All results',rs);
-renderHistory();
+for(i=0;i<GD.diffs.length;i++){if(dfs[GD.diffs[i]])fs.push(GD.diffs[i]);}
+ds.sort();ds.reverse();rs.sort();ms.sort();
+fillSel('hDay','All days',ds);fillSel('hRes','All results',rs);fillSel('hMap','All maps',ms);fillSel('hDiff','All difficulties',fs);
+renderHistory();renderSessions();
 }
 function fillSel(id,first,vals){
 var sel=$(id),cur=sel.value,i,o,has=false;
@@ -4186,12 +5175,15 @@ sel.value=has?cur:'';
 function hcell(row,txt,cls,color){var c=el('span',cls||'',String(txt));if(color)c.style.color=color;row.appendChild(c);return c;}
 function rarCol(r){for(var i=0;i<RAR.length;i++){if(RAR[i][0]===r)return RAR[i][2];}return '';}
 function renderHistory(){
-var day=$('hDay').value,rs=$('hRes').value,q=String($('hItem').value||'').toLowerCase(),i,f,M=[],D={},dk=[],k,e,box,row,n,shown,col,typ,cur;
+var day=$('hDay').value,rs=$('hRes').value,mp=$('hMap').value,df=$('hDiff').value,q=String($('hItem').value||'').toLowerCase(),i,f,M=[],MC=[],D={},dk=[],k,e,box,row,n,shown,col,typ,cur;
 for(i=0;i<HIST.length;i++){
 f=HIST[i];
-if(day&&f[0].slice(0,10)!==day)continue;if(rs&&f[1]!==rs)continue;if(q&&f[2].toLowerCase().indexOf(q)<0)continue;
+if(rs&&f[1]!==rs)continue;if(mp&&f[6]!==mp)continue;if(df&&f[7]!==df)continue;if(q&&f[2].toLowerCase().indexOf(q)<0)continue;
+MC.push(f);
+if(day&&f[0].slice(0,10)!==day)continue;
 M.push(f);
 }
+renderChart(MC);renderRarBars(M);
 for(i=0;i<M.length;i++){
 f=M[i];k=f[0].slice(0,10);
 if(!D[k]){D[k]={r:{},n:0,gold:0,exp:0,gems:0,bpxp:0,rare:0};dk.push(k);}
@@ -4216,7 +5208,7 @@ $('hRowsTitle').textContent=M.length?('Rows · newest '+shown+' of '+M.length):'
 if(M.length){row=el('div','hrow hhead');hcell(row,'Time','hd');hcell(row,'Result','hr');hcell(row,'Item','hg');hcell(row,'Amount');box.appendChild(row);}
 for(i=M.length-1;i>=M.length-shown;i--){
 f=M[i];typ=f[3];col=TCOL[typ]||(typ==='chest'?'':rarCol(f[4]));
-row=el('div','hrow');hcell(row,f[0].slice(5,16),'hd');hcell(row,f[1],'hr');
+row=el('div','hrow');hcell(row,f[0].slice(5,16),'hd');hcell(row,f[1]+(f[6]?' · '+f[6]:''),'hr').title=f[1]+(f[6]?' · '+f[6]+(f[7]?' · '+f[7]:''):'');
 hcell(row,f[2]+(f[4]&&!TCOL[typ]&&typ!=='chest'?' · '+f[4]:''),'hg',col);
 hcell(row,TCOL[typ]?cnum(f[5]):String.fromCharCode(0x00D7)+f[5]);
 box.appendChild(row);
@@ -4397,12 +5389,13 @@ hookChip();return 1;
 function bindLbl(which){
 if(which==='hook')return $('hookKeyLbl');if(which==='toggle')return $('bindKey');if(which==='switch')return $('switchKeyLbl');
 if(which==='hl')return $('hlLbl');if(which==='hr')return $('hrLbl');
+if(which==='mapk')return $('mapKeyLbl');if(which==='diffk')return $('diffKeyLbl');
 if(which==='rfrom')return bindRow<0?$('addRemapTxt'):$('rk'+bindRow);
 if(which==='cfrom')return bindRow<0?$('addChordTxt'):$('ck'+bindRow);return null;
 }
 function startBind(which,row){
 if(binding||!ahk)return;
-if(which!=='hook'&&which!=='switch'&&which!=='rfrom'&&which!=='rto'&&which!=='cfrom'&&which!=='cto'&&which!=='hl'&&which!=='hr')which='toggle';
+if(which!=='hook'&&which!=='switch'&&which!=='rfrom'&&which!=='rto'&&which!=='cfrom'&&which!=='cto'&&which!=='hl'&&which!=='hr'&&which!=='mapk'&&which!=='diffk')which='toggle';
 binding=which;bindRow=(typeof row==='number')?row:-1;
 var b=bindLbl(which);if(b){b.textContent='Press a key';setC(b,'wait',true);}
 if(which==='rto'||which==='cto')toast('Press the key the game should get. Esc cancels.');
@@ -4431,6 +5424,11 @@ if(which==='hl'||which==='hr'){
 if(k){if(which==='hl')S.hookLeftKey=k;else S.hookRightKey=k;}
 syncHookUI();
 toast(ok===1?(which==='hl'?'Left':'Right')+' hook game key · '+keyName(k):(ok===2?'Use a different key for each hook':'Key not changed'));
+return 1;
+}
+if(which==='mapk'||which==='diffk'){
+renderWhere();nm=which==='mapk'?'Map key':'Difficulty key';
+toast(ok===1?(k?nm+' · '+keyName(k):nm+' removed'):(ok===2?used:'Key not changed'));
 return 1;
 }
 if(which==='hook'){S.hookKey=k;syncHookUI();}
@@ -4472,7 +5470,21 @@ if((n=up(t,'nav'))){showPage(n.getAttribute('data-page'));return;}
 if((n=up(t,'opt'))){showSub(n.getAttribute('data-sub'));return;}
 if((n=up(t,'sopt'))){k=n.parentNode.getAttribute('data-key');v=n.getAttribute('data-val');if(k&&v!==S[k]){save(k,v);syncSegs();toast((k==='missionPos'?'Mission overlay · ':'Overlay · ')+n.textContent);}return;}
 if((n=up(t,'popt'))){setPF(n.getAttribute('data-f'));return;}
-if((n=up(t,'pchip'))){toggleWish(n);return;}
+if((n=up(t,'pchip'))){k=n.getAttribute('data-perk');PSEL=(PSEL===k)?'':k;renderPerks();return;}
+if((n=up(t,'wishbtn'))){toggleWish(n);return;}
+if(up(t,'pclose')){PSEL='';renderPerks();return;}
+if((n=up(t,'qopt'))){showQ(n.getAttribute('data-q'));return;}
+if((n=up(t,'copt'))){setCM(n.getAttribute('data-m'));return;}
+if((n=up(t,'qrow'))){toggleQuest(n);return;}
+if(up(t,'gadd')){addGoal();return;}
+if((n=up(t,'gdel'))){delGoal(n);return;}
+if(up(t,'dcsave')){dcSave();return;}
+if(up(t,'dctest')){dcTest();return;}
+if(up(t,'dcdel')){dcDel(up(t,'dcdel'));return;}
+if((n=up(t,'sndplay'))){if(ahk){try{ahk.SoundTest(n.getAttribute('data-c'));}catch(x){}}return;}
+if((n=up(t,'sndpick'))){if(ahk){try{ahk.SoundPick(n.getAttribute('data-c'));}catch(x){}}return;}
+if((n=up(t,'sndreset'))){v=0;if(ahk){try{v=ahk.SoundReset(n.getAttribute('data-c'));}catch(x){}}renderSounds();toast(v==1?'Back to the built-in sound':'Could not change that sound');return;}
+if((n=up(t,'openfolder'))){if(ahk){try{ahk.OpenFolder(n.getAttribute('data-f'));}catch(x){}}return;}
 if(up(t,'bpset')){setBp();return;}
 if(up(t,'shareimp')){importCode();return;}
 if(up(t,'ghcheck')){ghCheck();return;}
@@ -4504,7 +5516,15 @@ if(up(t,'macrobtn')){toggleMacro();}
 };
 document.addEventListener('change',function(e){
 var t=e.target;if(!t||!t.getAttribute)return;
-if(t.id==='hDay'||t.id==='hRes'){renderHistory();return;}
+if(t.id==='hDay'||t.id==='hRes'||t.id==='hMap'||t.id==='hDiff'){renderHistory();return;}
+if(t.id==='wMap'||t.id==='wDiff'){setWhere(t.id==='wMap'?'map':'diff',t.value);return;}
+if(t.id==='gType'){goalTypeUI();return;}
+if(t.id==='gPerk')return;
+if(t.id==='pType'){PT=t.value;renderPerks();return;}
+if(t.id==='pLvl'){PLVL=parseInt(t.value,10)||0;renderPerks();return;}
+if(t.id==='qDiff'||t.id==='skDiff'){QD=t.value;$('qDiff').value=QD;$('skDiff').value=QD;renderPlanner();return;}
+if(t.id==='dRaid'){fillRaidDiffs();renderDrops();return;}
+if(t.id==='dMap'||t.id==='dDiff'||t.id==='dRDiff'){renderDrops();return;}
 if(t.getAttribute('data-item')){saveItem(t.getAttribute('data-item'));return;}
 if((' '+t.className+' ').indexOf(' csel ')>-1){
 var ci=parseInt(t.getAttribute('data-i'),10);if(!C[ci])return;
@@ -4524,9 +5544,17 @@ var t=e.target;if(!t||e.keyCode!==13)return;
 if(t.id==='profName')saveProfile(t.value,true);
 else if(t.id==='shareIn')importCode();
 else if(t.id==='bpTier'||t.id==='bpXp'||t.id==='bpMax')setBp();
+else if(t.id==='gTarget')addGoal();
+else if(t.id==='dcIn')dcSave();
 else if(t.getAttribute&&t.getAttribute('data-item'))t.blur();
 },false);
-document.addEventListener('keyup',function(e){var t=e.target;if(t&&t.id==='hItem'){clearTimeout(histT);histT=setTimeout(renderHistory,250);}},false);
+document.addEventListener('keyup',function(e){
+var t=e.target;if(!t)return;
+if(t.id==='hItem'){clearTimeout(histT);histT=setTimeout(renderHistory,250);}
+else if(t.id==='skHave'||t.id==='skWant'||t.id==='skGold'){clearTimeout(histT);histT=setTimeout(renderSkills,250);}
+else if(t.id==='dLuck'){clearTimeout(histT);histT=setTimeout(renderDrops,250);}
+else if(t.id==='qPrest'){clearTimeout(histT);histT=setTimeout(savePrestige,400);}
+},false);
 window.onresize=function(){fit();};
     )"
 }
@@ -4676,10 +5704,548 @@ if(typeof DEF[k]==='number'){var n=parseFloat(v);S[k]=isNaN(n)?DEF[k]:n;}else{S[
 if(!THEMES[S.theme])S.theme=DEF.theme;
 if(!BASE.hasOwnProperty(S.weather))S.weather=DEF.weather;
 cv=$('fx');cx=cv.getContext('2d');
-fit();buildTiles();bindRanges();syncAll();showPage('home');showSub('theme');startClock();
+fit();buildTiles();bindRanges();initNew();syncAll();showPage('home');showSub('theme');startClock();
 try{$('verTxt').textContent='Nexus v'+ahk.Version();}catch(x){}
 try{$('ghRepo').textContent=ahk.Repo();$('ghState').textContent=ahk.GhState();}catch(x){}
 return 1;
 }
     )"
 }
+; ===================== INTERFACE: JS (planner, goals, charts, alerts) =====================
+NexusJS3() {
+    return "
+    (
+var PSEL='',PT='',PLVL=0,QS='bp',QD='',CM='gold',HV=-1,CH={days:[],vals:[],mx:0},WH=['','','',''],CW=580,CHH=170;
+var GTYPES=[['gold','Gold'],['exp','EXP'],['gems','Gems'],['bpxp','BP XP'],['rounds','Rounds'],['tier','Battle pass tier'],['perk','A perk']];
+var WDAY=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+var RAIDS=[['Trost','Trost · Attack Titan'],['Shiganshina','Shiganshina · Armored Titan'],['Shiganshina 2','Shiganshina · Colossal Titan'],['Stohess','Stohess · Female Titan']];
+function fillOpts(sel,list,val){var i,o,has=false;while(sel.firstChild)sel.removeChild(sel.firstChild);for(i=0;i<list.length;i++){o=el('option','',list[i][1]);o.value=list[i][0];sel.appendChild(o);if(list[i][0]===val)has=true;}sel.value=has?val:(list.length?list[0][0]:'');}
+function pairs(a){var o=[],i;for(i=0;i<a.length;i++)o.push([a[i],a[i]]);return o;}
+function mapNames(){var o=[],k;for(k in GD.maps.Missions)o.push(k);return o;}
+function fmtInt(n){return String(Math.round(+n||0)).replace(/\B(?=(\d{3})+(?!\d))/g,',');}
+function parseAmt(s){var m=String(s||'').toLowerCase().replace(/[,\s_]/g,'').match(/^(\d+(?:\.\d+)?)([kmb]?)$/);if(!m)return 0;return Math.round(parseFloat(m[1])*(m[2]==='k'?1e3:(m[2]==='m'?1e6:(m[2]==='b'?1e9:1))));}
+function pct(v){if(!(v>0))return '0%';if(v<0.01)return '<0.01%';return (v>=10?v.toFixed(1):String(parseFloat(v.toFixed(2))))+'%';}
+function oneIn(v){if(!(v>0))return '';if(v>=100)return 'every time';return '1 in '+fmtInt(100/v);}
+function fmtWhen(sec){var d=new Date(sec*1000);return WDAY[d.getDay()]+' '+d.getDate()+' '+MON[d.getMonth()]+' '+d.getFullYear()+', '+pad(d.getHours())+':'+pad(d.getMinutes());}
+function durTxt(m){return m>=60?Math.floor(m/60)+'h '+pad(m%60)+'m':m+' min';}
+function prName(r){for(var i=0;i<PRAR.length;i++){if(PRAR[i][0]===r)return PRAR[i][1];}return r;}
+function prCol(r){for(var i=0;i<PRAR.length;i++){if(PRAR[i][0]===r)return PRAR[i][2];}return '';}
+function sessTotals(){var f=[];if(ahk){try{f=String(ahk.SessionTotals()).split('\t');}catch(x){}}return {rounds:+f[0]||0,gold:+f[1]||0,exp:+f[2]||0,gems:+f[3]||0,bpxp:+f[4]||0,minutes:+f[5]||0};}
+function initNew(){
+var i,p=[],g,k,lv=[],rs=[],cv=$('hChart');
+fillOpts($('gType'),GTYPES,'gold');
+for(g=0;g<PRAR.length;g++){for(k in GD.perks){if(GD.perks[k].r===PRAR[g][0])p.push([k,k+' · '+PRAR[g][1]]);}}
+fillOpts($('gPerk'),p,'');
+fillOpts($('pType'),[['','All types'],['Body','Body'],['Offense','Offense'],['Defense','Defense'],['Support','Support']],'');
+for(i=0;i<GD.ltags.length;i++)lv.push([String(i),'Level '+GD.ltags[i]]);
+fillOpts($('pLvl'),lv,'0');
+getWhere();QD=WH[1]||'Hard';
+fillOpts($('qDiff'),pairs(GD.diffs),QD);fillOpts($('skDiff'),pairs(GD.diffs),QD);
+fillOpts($('dMap'),pairs(mapNames()),WH[0]);fillOpts($('dDiff'),pairs(GD.diffs),QD);
+for(i=0;i<RAIDS.length;i++){if(GD.raids[RAIDS[i][0]])rs.push(RAIDS[i]);}
+fillOpts($('dRaid'),rs,'');fillRaidDiffs();
+$('qPrest').value=S.prestige?String(S.prestige):'';
+goalTypeUI();
+cv.onmousemove=chartMove;
+cv.onmouseleave=function(){setC($('hTip'),'show',false);if(HV!==-1){HV=-1;drawChart();}};
+}
+function getWhere(){var f=[];if(ahk){try{f=String(ahk.Where()).split('\t');}catch(x){}}WH=[f[0]||'',f[1]||'',f[2]||'',f[3]||''];return WH;}
+function renderWhere(){
+var w=getWhere();
+fillOpts($('wMap'),[['','Map not set']].concat(pairs(mapNames())),w[0]);
+fillOpts($('wDiff'),[['','Difficulty not set']].concat(pairs(GD.diffs)),w[1]);
+if(binding!=='mapk')$('mapKeyLbl').textContent=w[2]?keyName(w[2]):'None';
+if(binding!=='diffk')$('diffKeyLbl').textContent=w[3]?keyName(w[3]):'None';
+}
+function setWhere(kind,v){
+var got=v,nm=kind==='map'?'Map':'Difficulty';
+if(ahk){try{got=String(ahk.SetWhere(kind,v));}catch(x){}}
+renderWhere();renderTitles();
+toast(got===v?(v?nm+' · '+v:nm+' not set'):'Could not change that');
+}
+function onWhere(){renderWhere();renderTitles();return 1;}
+function goalTypeUI(){
+var ty=$('gType').value,p=ty==='perk';
+$('gTarget').style.display=p?'none':'';$('gPerk').style.display=p?'inline-block':'none';
+$('gTarget').placeholder=ty==='tier'?'Tier':(ty==='rounds'?'25':'150k, 2m...');
+}
+function goalNum(f){
+var p=+f[1]||0,t=+f[2]||1,ty=f[4];
+if(ty==='perk')return f[3]==='1'?'Got it':'Not yet';
+if(ty==='tier')return 'Tier '+p+' / '+t;
+if(ty==='rounds')return p+' / '+t+' rounds';
+return cnum(p)+' / '+cnum(t);
+}
+function renderGoals(){
+var L=[],box=$('goalList'),i,f,row,head,tt,rm,bar,fill,p,t;
+if(ahk){try{L=lines(ahk.GoalList());}catch(x){}}
+while(box.firstChild)box.removeChild(box.firstChild);
+$('goalCount').textContent=L.length+' of 3';
+if(!L.length)box.appendChild(el('div','desc empty','No goals yet. Pick what to count, type an amount and click Add.'));
+for(i=0;i<L.length;i++){
+f=L[i];p=+f[1]||0;t=+f[2]||1;
+row=el('div','goal');head=el('div','ghead');
+tt=el('div','title grow',f[0]);if(f[3]==='1')tt.appendChild(el('span','ptag','REACHED'));head.appendChild(tt);
+head.appendChild(el('span','gnum',goalNum(f)));
+rm=el('div','btn ghost sm gdel','Remove');rm.setAttribute('data-i',String(i+1));head.appendChild(rm);
+row.appendChild(head);
+if(f[4]!=='perk'){bar=el('div','bpbar');fill=el('div');fill.style.width=Math.min(100,Math.floor(p*100/t))+'%';bar.appendChild(fill);row.appendChild(bar);}
+box.appendChild(row);
+}
+}
+function addGoal(){
+var ty=$('gType').value,tg=ty==='perk'?'1':$('gTarget').value,pk=ty==='perk'?$('gPerk').value:'',ok=0,n=0;
+if(ahk){try{n=lines(ahk.GoalList()).length;if(n<3)ok=ahk.GoalAdd(ty,tg,pk);}catch(x){}}
+if(ok==1){$('gTarget').value='';renderGoals();toast('Goal added');return;}
+if(n>=3)toast('You can have up to 3 goals');
+else if(ty==='tier')toast('Set your battle pass on Home first, then pick a tier above yours');
+else if(ty==='perk')toast('Pick a perk first');
+else toast('Type an amount like 150k, 2m or 5000');
+}
+function delGoal(btn){
+if(btn.getAttribute('data-sure')!=='1'){btn.setAttribute('data-sure','1');btn.textContent='Sure?';setTimeout(function(){btn.setAttribute('data-sure','0');btn.textContent='Remove';},2500);return;}
+var ok=0;if(ahk){try{ok=ahk.GoalDel(btn.getAttribute('data-i'));}catch(x){}}
+renderGoals();toast(ok==1?'Goal removed':'Could not remove that goal');
+}
+function onGoals(){renderGoals();return 1;}
+function lnum(v){return parseFloat(Number(v).toPrecision(12));}
+function perkLines(name,lvl){
+var p=GD.perks[name],o=[],s,e,k,d,v,a,t,nm,j,ref,k2;
+if(!p)return o;
+s=p.s||{};e=p.e;
+if(!e||p.i){
+for(k in s){
+d=s[k];ref=false;
+if(e){for(j=0;j<e.length;j++){if(e[j].indexOf('{'+k+'}')>-1){ref=true;break;}}}
+if(ref||k==='Speed')continue;
+nm=k.replace(/_/g,' ').replace(/Cooldown/g,'CD');
+if(d.Max){o.push(nm.toUpperCase()+' is capped to '+(d.Base+lvl*d.Increment).toFixed(1)+'%');}
+else if(d.Multiplier){v=d.Base+lvl*d.Increment;o.push(nm.toUpperCase()+' is '+(v>1?'increased':'decreased')+' by '+(v<1?1/v:v).toFixed(2)+'x');}
+else if(d.Base===undefined&&d.Increment===undefined){
+for(k2 in d){v=lnum(d[k2].Base+lvl*d[k2].Increment);o.push((v%1===0?v.toFixed(1):String(v))+'% of your '+k2.replace(/_/g,' ').toUpperCase()+' changes to '+nm.toUpperCase());}
+}else{
+v=lnum(d.Base+lvl*d.Increment);a=Math.abs(v);
+if(nm==='Spear Count')t=String(Math.floor(a));
+else if(nm==='Health'||nm==='Health Regen')t=String(lnum(a));
+else t=a%1===0?a.toFixed(1):String(Math.floor(a*100)/100);
+t=nm.toUpperCase()+' '+((v<0||nm==='Injury Chance'||nm==='Cannon CD')?'decreases':'increases')+' by '+t;
+if(nm!=='Health'&&nm!=='Health Regen'&&nm!=='Spear Count')t+='%';
+o.push(t);
+}
+}
+}
+if(e){
+for(j=0;j<e.length;j++){
+o.push(e[j].replace(/\{([A-Za-z0-9_]+)\}/g,function(m,key){
+var dd=s[key],vv;if(!dd||dd.Base===undefined)return m;
+vv=lnum(dd.Base+lvl*dd.Increment);
+if(key==='Increased_Damage'||key==='Support_Increase'||key==='Skill_Increase')return vv.toFixed(2);
+if(key.indexOf('Seconds')>-1)return String(vv)+'s';
+if(/^(Strike|Shift|Extra|Ignore|Input|Boost_Dashes|Regen|Flare_Cap|Aggro_Range)$/.test(key))return String(Math.floor(vv));
+return (vv%1===0?vv.toFixed(1):String(vv))+'%';
+}));
+}
+}
+return o;
+}
+function perkInfo(f){
+var name=f[0],p=GD.perks[name],card=el('div','card pinfo'),head=el('div','ghead'),tt,wb,on=f[4]==='1',ls,i,meta;
+tt=el('div','title grow',name);tt.style.color=prCol(f[1]);head.appendChild(tt);
+wb=el('div','btn ghost sm wishbtn',on?String.fromCharCode(0x2605)+' On wishlist':'Add to wishlist');
+wb.setAttribute('data-perk',name);wb.setAttribute('data-wish',on?'1':'0');head.appendChild(wb);
+head.appendChild(el('div','btn ghost sm pclose','Close'));
+card.appendChild(head);
+meta=prName(f[1])+' · '+(p?p.t:'type unknown')+' · level '+GD.ltags[PLVL]+' ('+PLVL+' of 10)';
+meta+=+f[2]?' · you have '+String.fromCharCode(0x00D7)+f[2]+', first on '+f[3]:' · not got yet';
+card.appendChild(el('div','desc',meta));
+ls=perkLines(name,PLVL);
+if(!ls.length)card.appendChild(el('div','pline','Nexus has no details for this perk in its copy of the game data.'));
+for(i=0;i<ls.length;i++)card.appendChild(el('div','pline',ls[i]));
+return card;
+}
+function setCM(m){
+CM=m;var os=document.querySelectorAll('#chartSeg .copt'),i,idx=0,on;
+for(i=0;i<os.length;i++){on=os[i].getAttribute('data-m')===m;setC(os[i],'active',on);if(on)idx=i;}
+$('cglider').style.left=(3+idx*64)+'px';renderHistory();
+}
+function dayKey(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());}
+function renderChart(rows){
+var now=new Date(),i,k,d,idx={},days=[],vals=[],seen={},f,mx=0;
+for(i=13;i>=0;i--){d=new Date(now.getFullYear(),now.getMonth(),now.getDate()-i);idx[dayKey(d)]=days.length;days.push(d);vals.push(0);}
+for(i=0;i<rows.length;i++){
+f=rows[i];k=f[0].slice(0,10);if(!idx.hasOwnProperty(k))continue;
+if(CM==='rounds'){if(!seen[f[0]+'|'+f[1]]){seen[f[0]+'|'+f[1]]=1;vals[idx[k]]++;}}
+else if(f[3]===CM)vals[idx[k]]+=parseInt(f[5],10)||0;
+}
+for(i=0;i<vals.length;i++){if(vals[i]>mx)mx=vals[i];}
+CH={days:days,vals:vals,mx:mx};HV=-1;setC($('hTip'),'show',false);drawChart();
+}
+function chartMetric(v){return CM==='rounds'?v+(v===1?' round':' rounds'):cnum(v)+(CM==='gold'?' gold':(CM==='exp'?' EXP':' BP XP'));}
+function roundTop(g,x,y,w,h,r){g.beginPath();g.moveTo(x,y+h);g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);g.lineTo(x+w,y+h);g.closePath();g.fill();}
+function drawChart(){
+var cv=$('hChart'),g,b=(Z||1)*(DPR||1),top=20,bot=CHH-22,n=CH.vals.length,slot=CW/(n||1),bw=Math.min(24,slot*0.62),i,x,y,h,v,mx=CH.mx,th=T||THEMES.midnight,bi=-1,by=0;
+if(!cv||!cv.getContext)return;
+g=cv.getContext('2d');
+cv.width=Math.round(CW*b);cv.height=Math.round(CHH*b);g.setTransform(b,0,0,b,0,0);g.clearRect(0,0,CW,CHH);
+g.fillStyle=th.dark?'rgba(255,255,255,.08)':'rgba(30,40,80,.10)';g.fillRect(0,bot,CW,1);
+g.textAlign='center';g.textBaseline='alphabetic';
+if(!mx){g.fillStyle=th.muted;g.font='12px Segoe UI';g.fillText('No rounds in the last 14 days with these filters',CW/2,CHH/2);return;}
+g.fillRect(0,top,CW,1);g.fillRect(0,Math.round((top+bot)/2),CW,1);
+g.font='11px Segoe UI';
+for(i=0;i<n;i++){
+v=CH.vals[i];x=i*slot+(slot-bw)/2;h=v?Math.max(2,(bot-top)*v/mx):0;y=bot-h;
+if(v){g.globalAlpha=(HV<0||HV===i)?1:0.5;g.fillStyle=th.accent;roundTop(g,x,y,bw,h,Math.min(4,h,bw/2));g.globalAlpha=1;}
+if(v===mx&&bi<0){bi=i;by=y;}
+if((n-1-i)%2===0){g.fillStyle=th.muted;g.fillText(String(CH.days[i].getDate()),x+bw/2,CHH-6);}
+}
+g.fillStyle=th.text;g.font='600 11px Segoe UI';g.fillText(chartMetric(mx),Math.max(40,Math.min(CW-40,bi*slot+slot/2)),by-6);
+}
+function chartMove(e){
+e=e||window.event;
+var cv=$('hChart'),r=cv.getBoundingClientRect(),n=CH.vals.length,i,tip=$('hTip'),d,x,h,slot;
+if(!n||!CH.mx||!(r.right-r.left>0))return;
+slot=CW/n;i=Math.floor((e.clientX-r.left)/(r.right-r.left)*CW/slot);if(i<0||i>=n)i=-1;
+if(i===HV)return;
+HV=i;drawChart();
+if(i<0){setC(tip,'show',false);return;}
+d=CH.days[i];tip.textContent=WDAY[d.getDay()]+' '+d.getDate()+' '+MON[d.getMonth()]+' · '+chartMetric(CH.vals[i]);
+h=CH.vals[i]?Math.max(2,(CHH-42)*CH.vals[i]/CH.mx):0;
+x=Math.max(85,Math.min(CW-85,i*slot+slot/2));
+tip.style.width='170px';tip.style.textAlign='center';tip.style.left=(x-85)+'px';tip.style.top=Math.max(0,CHH-22-h-40)+'px';
+setC(tip,'show',true);
+}
+function renderRarBars(rows){
+var box=$('hRar'),c={},i,f,typ,mx=0,row,tr,fl,list=[],k,known={};
+for(i=0;i<rows.length;i++){f=rows[i];typ=f[3];if(TCOL[typ]||typ==='chest'||!f[4])continue;c[f[4]]=(c[f[4]]||0)+(parseInt(f[5],10)||0);}
+for(i=0;i<RAR.length;i++){known[RAR[i][0]]=1;if(c[RAR[i][0]])list.push([RAR[i][1],c[RAR[i][0]],RAR[i][2]]);}
+for(k in c){if(c.hasOwnProperty(k)&&!known[k]&&c[k])list.push([k.charAt(0).toUpperCase()+k.slice(1),c[k],prCol(k)||'#9CA3AF']);}
+while(box.firstChild)box.removeChild(box.firstChild);
+if(!list.length){box.appendChild(el('div','desc empty','No item or perk drops in these rows.'));return;}
+for(i=0;i<list.length;i++){if(list[i][1]>mx)mx=list[i][1];}
+for(i=0;i<list.length;i++){
+row=el('div','rbar');row.appendChild(el('span','rl',list[i][0]));
+tr=el('div','rt');fl=el('div','rf');fl.style.width=Math.max(1,Math.round(list[i][1]*100/mx))+'%';fl.style.backgroundColor=list[i][2];tr.appendChild(fl);row.appendChild(tr);
+row.appendChild(el('span','rn',fmtInt(list[i][1])));row.title=list[i][0]+' · '+fmtInt(list[i][1]);
+box.appendChild(row);
+}
+}
+function renderSessions(){
+var box=$('hSess'),L=[],i,f,row,m;
+if(ahk){try{L=lines(ahk.SessionRows());}catch(x){}}
+while(box.firstChild)box.removeChild(box.firstChild);
+if(!L.length){box.appendChild(el('div','desc empty','No sessions saved yet.'));return;}
+row=el('div','hrow hhead');hcell(row,'Started','hd');hcell(row,'Length');hcell(row,'Rounds');hcell(row,'Gold');hcell(row,'EXP');hcell(row,'BP XP');hcell(row,'Best drop','hg');box.appendChild(row);
+for(i=L.length-1;i>=0&&i>=L.length-30;i--){
+f=L[i];m=parseInt(f[2],10)||0;
+row=el('div','hrow');hcell(row,String(f[0]).slice(5,16),'hd');hcell(row,durTxt(m));hcell(row,f[3]);
+hcell(row,cnum(f[4]),'',TCOL.gold);hcell(row,cnum(f[5]),'',TCOL.exp);hcell(row,cnum(f[7]),'',TCOL.bpxp);
+hcell(row,f[9]||'-','hg').title=(f[9]||'')+(f[10]?' · '+f[10]:'');
+box.appendChild(row);
+}
+}
+function showQ(id){
+var os=document.querySelectorAll('#qseg .qopt'),i,idx=0,on,ids=['bp','sk','dr'];
+QS=id;
+for(i=0;i<os.length;i++){on=os[i].getAttribute('data-q')===id;setC(os[i],'active',on);if(on)idx=i;}
+$('qglider').style.left=(3+idx*92)+'px';
+for(i=0;i<ids.length;i++)setC($('q-'+ids[i]),'show',ids[i]===id);
+renderPlanner();
+}
+function renderPlanner(){if(QS==='sk')renderSkills();else if(QS==='dr')renderDrops();else renderPass();}
+function doneSet(){var o={},a=String(S.bpDone||'').split('|'),i;for(i=0;i<a.length;i++){if(a[i])o[a[i]]=1;}return o;}
+function savePrestige(){var v=parseInt($('qPrest').value,10);if(isNaN(v)||v<0)v=0;if(v>999)v=999;if(v!==S.prestige)save('prestige',v);renderPass();}
+function toggleQuest(n){
+var tag=n.getAttribute('data-q'),d=doneSet(),a=[],k,on;
+if(n.getAttribute('data-open')!=='1'){toast('That week has not opened yet');return;}
+on=!d[tag];if(on)d[tag]=1;else delete d[tag];
+for(k in d){if(d.hasOwnProperty(k))a.push(k);}
+save('bpDone',a.join('|'));renderPass();toast((on?'Done · ':'Not done · ')+tag);
+}
+function questText(q){
+var a=GD.pass.amounts[q[1]],tx=GD.qtext[q[1]]||q[1].replace(/_/g,' '),r=a?a[0]+'-'+a[1]:'?';
+tx=tx.replace('{x}',a&&a[2]?'X':r);if(q[2])tx+=' in '+q[2];if(a&&a[2])tx+=' (X is '+r+', scaled by the game)';
+return tx;
+}
+function bpBase(){var o=[],i;for(i=0;i<GD.diffs.length;i++)o.push(GD.diffs[i]+' '+GD.bp[GD.diffs[i]]);return o.join(', ');}
+function tierReward(type,val,mult,dif,pr){
+if(mult){var c=GD.gold[dif]?GD.gold[dif][1]:0;return fmtInt(Math.floor(c*(mult+pr/25)))+' Gold';}
+if(type==='Gems'||type==='Spins')return fmtInt(val)+' '+type;
+return (val>1?val+String.fromCharCode(0x00D7)+' ':'')+type;
+}
+function renderPass(){
+var P=GD.pass,now=new Date().getTime()/1000,left=P.end-now,days=Math.max(0,Math.ceil(left/86400)),f=[],t,x,m,got,r,i,j,q,wk,hd,open,box,row,d=doneSet(),qopen=0,qlater=0,dif=$('qDiff').value||'Hard',pr=parseInt(S.prestige,10)||0,per,src,need,last=P.tiers.length,plan,rounds,qxp,nextWeek=-1,dn,tr,nx;
+if(ahk){try{f=String(ahk.BpInfo()).split('\t');}catch(er){}}
+t=parseInt(f[0],10)||0;x=parseInt(f[1],10)||0;m=parseInt(f[2],10)||0;got=parseInt(f[3],10)||0;r=parseInt(f[4],10)||0;
+for(i=0;i<P.weeks.length;i++){
+open=now>=P.weeks[i][0];if(!open&&nextWeek<0)nextWeek=i;
+for(j=0;j<P.weeks[i][1].length;j++){if(!d[P.weeks[i][1][j][0]]){if(open)qopen++;else qlater++;}}
+}
+$('bpSeason').textContent=left>0?'Season ends '+fmtWhen(P.end)+' · '+days+(days===1?' day':' days')+' left':'This battle pass season has ended';
+if(!m)plan='Set your tier and XP on Home (Battle pass card) to get an estimate.';
+else{
+need=t>=last?0:Math.max(0,(last-t)*m-x);
+per=(r&&got)?got/r:GD.bp[dif];src=(r&&got)?'your average this session':'the game base for '+dif;
+qxp=(qopen+qlater)*1000;
+if(need<=0)plan='Tier '+t+' · you have reached the last tier ('+last+').';
+else{
+rounds=Math.max(0,Math.ceil((need-qxp)/per));
+plan='Tier '+t+' of '+last+' · '+fmtInt(need)+' BP XP to go. About '+fmtInt(rounds)+' rounds at '+fmtInt(per)+' BP XP per round ('+src+'), plus the '+(qopen+qlater)+' quests not ticked ('+fmtInt(qxp)+' XP).';
+if(rounds&&days>0)plan+=' That is about '+fmtInt(Math.ceil(rounds/days))+' rounds a day until the end.';
+}
+}
+$('bpPlan').textContent=plan;
+$('bpPlanNote').textContent='Assumes every tier needs '+(m?fmtInt(m)+' XP like your current one':'the same XP')+': the game sends that number per tier and Nexus only knows the one you typed. Base BP XP per mission or raid in the game: '+bpBase()+'. Waves give none.';
+box=$('bpWeeks');while(box.firstChild)box.removeChild(box.firstChild);
+for(i=P.weeks.length-1;i>=0;i--){
+open=now>=P.weeks[i][0];if(!open&&i!==nextWeek)continue;
+dn=0;for(j=0;j<P.weeks[i][1].length;j++){if(d[P.weeks[i][1][j][0]])dn++;}
+wk=el('div','wk');hd=el('div','wkh');
+hd.appendChild(el('span','grow','Week '+(i+1)+(open?'':' · opens '+fmtWhen(P.weeks[i][0]))));
+hd.appendChild(el('span','',dn+' / '+P.weeks[i][1].length+' done'));wk.appendChild(hd);
+for(j=0;j<P.weeks[i][1].length;j++){
+q=P.weeks[i][1][j];
+row=el('div','qrow'+(d[q[0]]?' done':'')+(open?'':' shut'));row.setAttribute('data-q',q[0]);row.setAttribute('data-open',open?'1':'0');
+row.appendChild(el('span','qc sym',String.fromCharCode(d[q[0]]?0x2611:0x2610)));
+row.appendChild(el('span','qt',questText(q)));row.appendChild(el('span','qx','+'+fmtInt(q[3])+' XP'));
+wk.appendChild(row);
+}
+box.appendChild(wk);
+}
+if(!box.firstChild)box.appendChild(el('div','desc empty','No weeks open yet.'));
+box=$('bpTiers');while(box.firstChild)box.removeChild(box.firstChild);
+row=el('div','trow hhead');row.appendChild(el('span','tn','Tier'));row.appendChild(el('span','','Free'));row.appendChild(el('span','','Premium'));box.appendChild(row);
+for(i=0;i<last;i++){
+tr=P.tiers[i];
+row=el('div','trow'+(m&&i+1<=t?' got':'')+(m&&i+1===t+1?' next':''));
+row.appendChild(el('span','tn','Tier '+(i+1)));row.appendChild(el('span','',tierReward(tr[0],tr[1],tr[2],dif,pr)));row.appendChild(el('span','',tierReward(tr[3],tr[4],tr[5],dif,pr)));
+box.appendChild(row);
+}
+$('bpTierDesc').textContent='Free and premium reward for each tier. Gold uses the game formula for '+dif+' at prestige '+pr+' (both set above).'+(m?' Faded tiers are the ones you have reached.':'');
+nx=m?box.children[Math.min(t+1,last)]:null;
+box.scrollTop=nx?Math.max(0,(nx.offsetTop||0)-(box.offsetTop||0)-70):0;
+}
+function renderSkills(){
+var have=parseInt($('skHave').value,10),want=parseInt($('skWant').value,10),gold=parseAmt($('skGold').value),dif=$('skDiff').value||'Hard',i,c,tot=0,box=$('skList'),row,st=sessTotals(),per,src,need,rn;
+if(isNaN(have)||have<0)have=0;if(have>500)have=500;if(isNaN(want)||want<1)want=1;if(want>30)want=30;
+while(box.firstChild)box.removeChild(box.firstChild);
+row=el('div','hrow hhead');hcell(row,'Skill','hd');hcell(row,'Gold');hcell(row,'Running total','hg');box.appendChild(row);
+for(i=0;i<want;i++){
+c=Math.floor(GD.skill[0]*Math.pow(GD.skill[1],have+i));tot+=c;
+row=el('div','hrow');hcell(row,'Skill '+(have+i+1),'hd');hcell(row,fmtInt(c),'',TCOL.gold);hcell(row,fmtInt(tot),'hg');box.appendChild(row);
+}
+$('skTotal').textContent=fmtInt(tot)+' gold for '+want+(want===1?' skill':' skills')+' (skills with their own price are not counted)';
+per=(st.rounds&&st.gold)?st.gold/st.rounds:(GD.gold[dif]?GD.gold[dif][1]:0);
+src=(st.rounds&&st.gold)?'your average this session':'the game base for '+dif+', before boosts and map bonuses';
+need=tot-gold;
+if(need<=0)$('skRounds').textContent='You have enough: '+fmtInt(-need)+' gold left over.';
+else{
+rn=per>0?Math.ceil(need/per):0;
+$('skRounds').textContent=(gold?fmtInt(need)+' more gold. ':'')+'About '+fmtInt(rn)+' rounds at '+fmtInt(per)+' gold per round ('+src+').'+(st.minutes>=5&&st.rounds?' At this session pace that is about '+durTxt(Math.round(rn*st.minutes/st.rounds))+'.':'');
+}
+}
+function fillRaidDiffs(){
+var r=GD.raids[$('dRaid').value],o=[],i,cur=$('dRDiff').value||QD;
+if(r){for(i=0;i<GD.diffs.length;i++){if((r.Free&&r.Free[GD.diffs[i]])||(r.Premium&&r.Premium[GD.diffs[i]]))o.push([GD.diffs[i],GD.diffs[i]]);}}
+fillOpts($('dRDiff'),o,cur);
+}
+function dSection(box,title,rows){
+var row=el('div','hrow hhead'),i,c;
+hcell(row,title,'hg');hcell(row,'Chance');hcell(row,'About','hr');box.appendChild(row);
+if(!rows.length){box.appendChild(el('div','desc empty','Nothing on this difficulty.'));return;}
+for(i=0;i<rows.length;i++){
+row=el('div','hrow');c=hcell(row,rows[i][0],'hg');if(rows[i][2])c.appendChild(el('span','dtag','LUCK'));
+hcell(row,pct(rows[i][1]));hcell(row,oneIn(rows[i][1]),'hr');box.appendChild(row);
+}
+}
+function byChance(a,b){return b[1]-a[1];}
+function renderDrops(){
+var mp=$('dMap').value,df=$('dDiff').value,lk=parseFloat($('dLuck').value),box=$('dList'),od=GD.odds[df]||{},first='',sum=0,o={},k,v,i,rows=[],items=[],tb,raid,rdf,c,list,tot,w,chs=[['Free','Raider\'s Chest (free)'],['Premium','Emperor\'s Trove (premium)']];
+if(!(lk>0&&lk<=100))lk=1;
+for(i=0;i<GD.rars.length;i++){if((od[GD.rars[i]]||0)>0){first=GD.rars[i];break;}}
+for(i=0;i<GD.rars.length;i++){k=GD.rars[i];v=od[k]||0;if(!v)continue;if(k!==first&&(k==='Epic'||k==='Legendary'||k==='Mythic'||k==='Divine'))v*=lk;o[k]=v;sum+=v;}
+for(i=0;i<GD.rars.length;i++){k=GD.rars[i];if(o[k])rows.push([k==='Divine'?'Divine Fragment':k+' Perk',o[k]*100/sum,k!==first&&(k==='Epic'||k==='Legendary'||k==='Mythic'||k==='Divine')]);}
+tb=GD.drops[mp]&&GD.drops[mp][df]?GD.drops[mp][df]:{};
+for(k in tb){if(tb.hasOwnProperty(k))items.push([k,tb[k]*lk,true]);}
+tb=GD.ddrops[df]||{};
+for(k in tb){if(tb.hasOwnProperty(k))items.push([k,tb[k]*lk,true]);}
+items.sort(byChance);
+$('dTitle').textContent='Missions · '+mp+' · '+df+(lk!==1?' · luck '+lk:'');
+while(box.firstChild)box.removeChild(box.firstChild);
+dSection(box,'Perk rarity',rows);dSection(box,'Item drops',items);
+box=$('dRaidList');while(box.firstChild)box.removeChild(box.firstChild);
+raid=GD.raids[$('dRaid').value];rdf=$('dRDiff').value;
+for(c=0;c<chs.length;c++){
+tb=raid&&raid[chs[c][0]]?raid[chs[c][0]][rdf]:null;list=[];tot=0;
+if(tb){for(k in tb){if(!tb.hasOwnProperty(k))continue;w=tb[k][0]*(tb[k][1]?lk:1);tot+=w;list.push([k,w,!!tb[k][1]]);}}
+for(i=0;i<list.length;i++)list[i][1]=tot>0?list[i][1]*100/tot:0;
+list.sort(byChance);dSection(box,chs[c][1],list);
+}
+}
+function renderAlerts(){var s='';if(ahk){try{s=String(ahk.WebhookInfo()||'');}catch(x){}}$('dcInfo').textContent=s?'Connected · '+s:'No webhook set';renderSounds();}
+function dcSave(){
+var v=$('dcIn').value,ok=0;
+if(!v){toast('Paste your webhook link first');return;}
+if(ahk){try{ok=ahk.SetWebhook(v);}catch(x){}}
+if(ok==1){$('dcIn').value='';renderAlerts();toast('Webhook saved · click Test to try it');}
+else toast('That is not a Discord webhook link');
+}
+function dcTest(){var ok=0;if(ahk){try{ok=ahk.DcTest();}catch(x){}}toast(ok==1?'Test sent · check your Discord channel':'Save a webhook first');}
+function dcDel(btn){
+var s='';if(ahk){try{s=String(ahk.WebhookInfo()||'');}catch(x){}}
+if(!s){toast('No webhook set');return;}
+if(btn.getAttribute('data-sure')!=='1'){btn.setAttribute('data-sure','1');btn.textContent='Sure?';setTimeout(function(){btn.setAttribute('data-sure','0');btn.textContent='Remove';},2500);return;}
+btn.setAttribute('data-sure','0');btn.textContent='Remove';
+try{ahk.SetWebhook('');}catch(x){}
+renderAlerts();toast('Webhook removed');
+}
+function renderSounds(){
+var box=$('sndList'),L=[],i,f,row,info,b;
+if(ahk){try{L=lines(ahk.SoundList());}catch(x){}}
+while(box.firstChild)box.removeChild(box.firstChild);
+for(i=0;i<L.length;i++){
+f=L[i];row=el('div','row');info=el('div','grow');
+info.appendChild(el('div','title',f[1]));info.appendChild(el('div','desc',f[2]?'Your file · '+f[2]:'Built-in sound'));row.appendChild(info);
+b=el('div','btn ghost sm sndplay','Play');b.setAttribute('data-c',f[0]);row.appendChild(b);
+b=el('div','btn ghost sm sndpick','Choose');b.setAttribute('data-c',f[0]);row.appendChild(b);
+if(f[2]){b=el('div','btn ghost sm sndreset','Reset');b.setAttribute('data-c',f[0]);row.appendChild(b);}
+box.appendChild(row);
+}
+}
+function onSounds(msg){renderSounds();if(msg)toast(String(msg));return 1;}
+    )"
+}
+
+; ===================== INTERFACE: game data (Planner, perk details, drop tables) =====================
+; Copied from the game's own modules in a decompile of AOTR made in Dec 2026, only
+; to show them: ReplicatedStorage\Modules\Storage\Perks, Pass, Quest, Values, Drops
+; and Objectives (built by gen_gamedata.js). They go out of date when the game updates.
+NexusData() {
+    return "
+    (
+var GD={
+src:'AOTR decompile, Storage modules, Dec 2026',
+diffs:['Easy','Normal','Hard','Severe','Aberrant','Freedom'],
+rars:['Common','Rare','Epic','Legendary','Mythic','Divine'],
+perks:{
+'Enhanced Metabolism':{'r':'common','t':'Body','s':{'Health_Regen':{'Base':2,'Increment':0.1}},'e':null,'i':0},
+'Mighty':{'r':'common','t':'Offense','s':{'ODM_Damage':{'Base':5,'Increment':0.5}},'e':null,'i':0},
+'Cripple':{'r':'common','t':'Offense','s':{'Crit_Damage':{'Base':5,'Increment':0.5}},'e':null,'i':0},
+'Lucky':{'r':'common','t':'Offense','s':{'Crit_Chance':{'Base':2.5,'Increment':0.25}},'e':null,'i':0},
+'Hollow':{'r':'common','t':'Offense','s':{'Swing_Speed':{'Base':2.5,'Increment':0.25}},'e':null,'i':0},
+'Enduring':{'r':'common','t':'Defense','s':{'Ignore':{'Base':1,'Increment':0.1}},'e':['Ignore up to {Ignore} injury(s)'],'i':0},
+'Fortitude':{'r':'common','t':'Defense','s':{'Health':{'Base':10,'Increment':1.5}},'e':null,'i':0},
+'Gear Beginner':{'r':'common','t':'Support','s':{'ODM_Control':{'Base':2.5,'Increment':0.25}},'e':null,'i':0},
+'First Aid':{'r':'common','t':'Support','s':{'Extra':{'Base':1,'Increment':0.1}},'e':['Gain {Extra} more bandage(s)'],'i':0},
+'Critical Hunter':{'r':'rare','t':'Body','s':{'Crit_Chance':{'Base':5,'Increment':0.5},'Blade_Durability':{'Base':7.5,'Increment':0.75}},'e':null,'i':0},
+'Forceful':{'r':'rare','t':'Offense','s':{'ODM_Damage':{'Base':7.5,'Increment':0.75}},'e':null,'i':0},
+'Mangle':{'r':'rare','t':'Offense','s':{'Crit_Damage':{'Base':10,'Increment':1}},'e':null,'i':0},
+'Blessed':{'r':'rare','t':'Offense','s':{'Crit_Chance':{'Base':5,'Increment':0.5}},'e':null,'i':0},
+'Lightweight':{'r':'rare','t':'Offense','s':{'Swing_Speed':{'Base':5,'Increment':0.5}},'e':null,'i':0},
+'Tough':{'r':'rare','t':'Defense','s':{'Damage_Reduction':{'Base':3.5,'Increment':0.4}},'e':null,'i':0},
+'Unyielding':{'r':'rare','t':'Defense','s':{'Ignore':{'Base':2,'Increment':0.1}},'e':['Ignore up to {Ignore} injury(s)'],'i':0},
+'Protection':{'r':'rare','t':'Defense','s':{'Injury_Chance':{'Base':5,'Increment':0.5}},'e':null,'i':0},
+'Heightened Vitality':{'r':'rare','t':'Defense','s':{'Health':{'Base':25,'Increment':2.5}},'e':null,'i':0},
+'Gear Intermediate':{'r':'rare','t':'Support','s':{'ODM_Control':{'Base':7.5,'Increment':0.25},'ODM_Speed':{'Base':5,'Increment':0.25}},'e':null,'i':0},
+'Fully Stocked':{'r':'rare','t':'Support','s':{'Extra':{'Base':2,'Increment':0.1}},'e':['Gain {Extra} more bandage(s)'],'i':0},
+'Experimental Shells':{'r':'rare','t':'Support','s':{'AoE':{'Base':25,'Increment':2.5}},'e':['AOE increased by {AoE} for flares/acoustic shells'],'i':0},
+'Solo':{'r':'epic','t':'Body','s':{'All':{'Base':5,'Increment':0.25}},'e':['ALL ODM stats increase by {All}'],'i':0},
+'Resilient':{'r':'epic','t':'Body','s':{'Shift':{'Base':1,'Increment':0.1},'Awakening_Bar':{'Base':5,'Increment':0.5}},'e':['Maximum shifts increase by {Shift}','Awakening Bar fills {Awakening_Bar} faster'],'i':0},
+'Reckless Abandon':{'r':'epic','t':'Offense','s':{'Crit_Damage':{'Base':20,'Increment':1},'Crit_Chance':{'Base':-10,'Increment':0.25}},'e':null,'i':0},
+'Flawed Release':{'r':'epic','t':'Offense','s':{'Crit_Chance':{'Base':10,'Increment':1},'Crit_Damage':{'Base':-30,'Increment':0.5}},'e':null,'i':0},
+'Focus':{'r':'epic','t':'Offense','s':{'Crit_Damage':{'Base':10,'Increment':0.5},'Crit_Chance':{'Base':3,'Increment':0.2}},'e':null,'i':0},
+'Peerless Strength':{'r':'epic','t':'Offense','s':{'ODM_Damage':{'Base':10,'Increment':1}},'e':null,'i':0},
+'Mutilate':{'r':'epic','t':'Offense','s':{'Crit_Damage':{'Base':20,'Increment':1.5}},'e':null,'i':0},
+'Luminous':{'r':'epic','t':'Offense','s':{'Crit_Chance':{'Base':10,'Increment':0.5}},'e':null,'i':0},
+'Speedy':{'r':'epic','t':'Offense','s':{'Swing_Speed':{'Base':10,'Increment':0.5}},'e':null,'i':0},
+'Butcher':{'r':'epic','t':'Offense','s':{'Strike':{'Base':2,'Increment':0.1}},'e':['Can now hit {Strike} more limbs at once'],'i':0},
+'Warrior':{'r':'epic','t':'Offense','s':{'Shifter_Damage':{'Base':7.5,'Increment':0.75}},'e':null,'i':0},
+'Hardy':{'r':'epic','t':'Defense','s':{'Damage_Reduction':{'Base':10,'Increment':0.5}},'e':null,'i':0},
+'Unbreakable':{'r':'epic','t':'Defense','s':{'Ignore':{'Base':3,'Increment':0.1}},'e':['Ignore up to {Ignore} injury(s)'],'i':0},
+'Safeguard':{'r':'epic','t':'Defense','s':{'Injury_Chance':{'Base':12,'Increment':0.4}},'e':null,'i':0},
+'Stalwart Durability':{'r':'epic','t':'Defense','s':{'Health':{'Base':50,'Increment':2.5}},'e':null,'i':0},
+'Gear Expert':{'r':'epic','t':'Support','s':{'ODM_Control':{'Base':10,'Increment':0.25},'ODM_Speed':{'Base':7.5,'Increment':0.25}},'e':null,'i':0},
+'Adrenaline':{'r':'epic','t':'Support','s':{'Chance':{'Base':8,'Increment':1},'Regenerate_2':{'Base':5,'Increment':0.25}},'e':['{Chance} chance to restore {Regenerate_2} HEALTH per kill'],'i':0},
+'Siphoning':{'r':'epic','t':'Support','s':{'Regenerate':{'Base':1,'Increment':0.1}},'e':['Gas Bar increases by {Regenerate} per kill'],'i':0},
+'Trauma Battery':{'r':'epic','t':'Support','s':{'Bonus':{'Base':2.5,'Increment':0.25}},'e':['Allies\' recover {Bonus} HEALTH whenever you use a heal'],'i':0},
+'Munitions Expert':{'r':'epic','t':'Support','s':{'Spear_Count':{'Base':1,'Increment':0.1}},'e':null,'i':0},
+'Tyrant\'s Stare':{'r':'legendary','t':'Body','s':{'ODM_Damage':{'Crit_Chance':{'Base':25,'Increment':1.5},'Crit_Damage':{'Base':15,'Increment':1}},'Crit_Chance':{'Max':true,'Base':0,'Increment':1}},'e':null,'i':0},
+'Flame Rhapsody':{'r':'legendary','t':'Body','s':{'Crit_Damage':{'Multiplier':true,'Base':2,'Increment':0.03},'Crit_Chance':{'Max':true,'Base':5,'Increment':0.75}},'e':null,'i':0},
+'Wind Rhapsody':{'r':'legendary','t':'Body','s':{'Crit_Chance':{'Multiplier':true,'Base':2,'Increment':0.04},'Crit_Damage':{'Multiplier':true,'Base':0.5,'Increment':0.01}},'e':null,'i':0},
+'Perfect Form':{'r':'legendary','t':'Body','s':{'ODM_Damage':{'Base':7.5,'Increment':0.25},'Speed':{'Base':70,'Increment':-2}},'e':['Deal maximum DAMAGE with {Speed} of your maximum SPEED'],'i':1},
+'Perfect Soul':{'r':'legendary','t':'Body','s':{'All':{'Base':7.5,'Increment':0.25}},'e':['ALL ODM stats increase by {All}'],'i':0},
+'Indefatigable':{'r':'legendary','t':'Body','s':{'Shift':{'Base':2,'Increment':0.1},'Awakening_Bar':{'Base':15,'Increment':1}},'e':['Maximum shifts increase by {Shift}','Awakening Bar fills {Awakening_Bar} faster'],'i':0},
+'Unparalleled Strength':{'r':'legendary','t':'Offense','s':{'ODM_Damage':{'Base':15,'Increment':1}},'e':null,'i':0},
+'Eviscerate':{'r':'legendary','t':'Offense','s':{'Crit_Damage':{'Base':30,'Increment':2}},'e':null,'i':0},
+'Sanctified':{'r':'legendary','t':'Offense','s':{'Crit_Chance':{'Base':15,'Increment':0.5}},'e':null,'i':0},
+'Peerless Focus':{'r':'legendary','t':'Offense','s':{'Crit_Chance':{'Base':7.5,'Increment':0.25},'Crit_Damage':{'Base':20,'Increment':1}},'e':null,'i':0},
+'Carnifex':{'r':'legendary','t':'Offense','s':{'Strike':{'Base':3,'Increment':0.2}},'e':['Can now hit {Strike} more limbs at once'],'i':0},
+'Warchief':{'r':'legendary','t':'Offense','s':{'Shifter_Damage':{'Base':12,'Increment':0.8}},'e':null,'i':0},
+'Bombardier':{'r':'legendary','t':'Offense','s':{'Cannon_Damage':{'Base':15,'Increment':1},'Cannon_AoE':{'Base':7.5,'Increment':0.5},'Cannon_Cooldown':{'Base':5,'Increment':0.25}},'e':null,'i':0},
+'Peerless Constitution':{'r':'legendary','t':'Defense','s':{'Damage_Reduction':{'Base':15,'Increment':0.5},'Injury_Chance':{'Base':15,'Increment':1}},'e':null,'i':0},
+'Robust':{'r':'legendary','t':'Defense','s':{'Damage_Reduction':{'Base':20,'Increment':0.75}},'e':null,'i':0},
+'Invincible':{'r':'legendary','t':'Defense','s':{'Ignore':{'Base':3,'Increment':0.2}},'e':['Ignore up to {Ignore} injury(s)'],'i':0},
+'Aegis':{'r':'legendary','t':'Defense','s':{'Injury_Chance':{'Base':25,'Increment':1.5}},'e':null,'i':0},
+'Font of Vitality':{'r':'legendary','t':'Defense','s':{'Health':{'Base':100,'Increment':2.5}},'e':null,'i':0},
+'Peerless Commander':{'r':'legendary','t':'Support','s':{'Support_Increase':{'Base':1.1,'Increment':0.015},'Regen':{'Base':2.5,'Increment':0.25},'Seconds':{'Base':15,'Increment':1}},'e':['Flares and orders have their effects multiplied by {Support_Increase}x','ALL party members\' HEALTH REGEN increased by {Regen} for {Seconds} after using an order','Acoustic flares force Abnormals to drop players'],'i':0},
+'Courage Catalyst':{'r':'legendary','t':'Support','s':{'Skill_Cooldown_Seconds':{'Base':0.75,'Increment':0.025},'Seconds':{'Base':5,'Increment':0.5},'ODM_Control':{'Base':4,'Increment':0.2}},'e':['Allies\' SKILL CD reduced by {Skill_Cooldown_Seconds} per kill','Allies\' ODM CONTROL increased by {ODM_Control} for {Seconds} per kill'],'i':0},
+'Gear Master':{'r':'legendary','t':'Support','s':{'ODM_Control':{'Base':12.5,'Increment':0.25},'ODM_Speed':{'Base':10,'Increment':0.25}},'e':null,'i':0},
+'Exhumation':{'r':'legendary','t':'Support','s':{'Regenerate':{'Base':2,'Increment':0.2}},'e':['Gas Bar increases by {Regenerate} per kill'],'i':0},
+'Sixth Sense':{'r':'legendary','t':'Support','s':{'ODM_Range':{'Base':7.5,'Increment':0.25}},'e':['You can see the outlines of ALL titans'],'i':1},
+'Munitions Master':{'r':'legendary','t':'Support','s':{'Spear_Count':{'Base':2,'Increment':0.2}},'e':null,'i':0},
+'Founder\'s Blessing':{'r':'mythic','t':'Body','s':{'Shift':{'Base':3,'Increment':0.2},'Awakening_Bar':{'Base':25,'Increment':1},'Shifter_All':{'Base':10,'Increment':0.5},'Aggro_Range':{'Base':100,'Increment':5}},'e':['Maximum shifts increase by {Shift}','Awakening Bar fills {Awakening_Bar} faster','Aggro range increases by {Aggro_Range}m','ALL TITAN stats increase by {Shifter_All}'],'i':1},
+'Heavenly Restriction':{'r':'mythic','t':'Body','s':{'All':{'Base':15,'Increment':1.5},'Kill_Chance':{'Base':10,'Increment':1},'Damage_Resistance':{'Base':10,'Increment':0.5}},'e':['ALL equipped skills are disabled','ALL ODM stats increase by {All}','{Kill_Chance} chance to instantly execute titans upon injuring them','DAMAGE RESISTANCE increases by {Damage_Resistance}'],'i':1},
+'Maximum Firepower':{'r':'mythic','t':'Body','s':{'Spear_Count':{'Base':2,'Increment':0.2},'Spear_Speed':{'Base':20,'Increment':2},'TS_All':{'Base':10,'Increment':0.5}},'e':['ALL TS stats increase by {TS_All}','Spears no longer have recoil when fired'],'i':1},
+'Kengo':{'r':'mythic','t':'Offense','s':{'Strike':{'Base':2,'Increment':0.2},'ODM_Damage':{'Base':25,'Increment':1.5},'Blade_Durability':{'Base':10,'Increment':1}},'e':['Can now hit {Strike} more limbs at once'],'i':1},
+'Black Flash':{'r':'mythic','t':'Offense','s':{'Crit_Increase':{'Base':0.3,'Increment':0.03}},'e':['Every 1.0% of SPEED gives an extra {Crit_Increase} CRIT DAMAGE','Dashes have 10.0% more speed and phase through titans','Deal maximum DAMAGE every critical hit'],'i':1},
+'Art of War':{'r':'mythic','t':'Offense','s':{'Shifter_Damage':{'Base':30,'Increment':1},'Punching_Speed':{'Base':7.5,'Increment':0.25}},'e':null,'i':0},
+'Everlasting Flame':{'r':'mythic','t':'Offense','s':{'Blast_Radius':{'Base':15,'Increment':1.5},'Burn_Damage':{'Base':7.5,'Increment':1.25}},'e':['Every hit with ODM does {Burn_Damage} BURN DAMAGE'],'i':1},
+'Blitzkrieg':{'r':'mythic','t':'Offense','s':{'Cannon_Damage':{'Base':25,'Increment':1.5},'Cannon_AoE':{'Base':12.5,'Increment':0.75},'Cannon_Cooldown':{'Base':10,'Increment':0.5}},'e':['CANNON SHOTS inflict BURN on hit'],'i':1},
+'Immortal':{'r':'mythic','t':'Defense','s':{'Health':{'Base':100,'Increment':2.5},'Damage_Reduction':{'Base':22.5,'Increment':0.75},'Injury_Chance':{'Base':15,'Increment':0.75}},'e':null,'i':0},
+'Adaptation':{'r':'mythic','t':'Defense','s':{'Increased_Damage':{'Base':2,'Increment':-0.05},'Health_Regen':{'Base':3,'Increment':0.2}},'e':['Take {Increased_Damage}x more DAMAGE','Getting hit by an attack 2 times makes you immune to that attack, stacking up to 3 times [DAMAGE immunity is half as effective whilst shifted]'],'i':1},
+'Tatsujin':{'r':'mythic','t':'Support','s':{'ODM_Range':{'Base':15,'Increment':1},'ODM_Speed':{'Base':10,'Increment':1},'ODM_Control':{'Base':15,'Increment':1},'ODM_Gas':{'Base':10,'Increment':0.5}},'e':null,'i':0},
+'Font of Inspiration':{'r':'mythic','t':'Support','s':{'Support_Resistance':{'Base':10,'Increment':0.5},'Support_Increase':{'Base':1.25,'Increment':0.025}},'e':['Flares and orders have their cooldowns halved, and their effects multiplied by {Support_Increase}x','Orders can now be used mid-air','DAMAGE RESISTANCE increases by {Support_Resistance} for those affected by your orders'],'i':0},
+'Soulfeed':{'r':'mythic','t':'Support','s':{'Regenerate':{'Base':1.5,'Increment':0.1},'Regenerate_3':{'Base':0.75,'Increment':0.075}},'e':['Gas Bar increases by {Regenerate} per kill','HEALTH increases by {Regenerate_3} per kill','You can see the outlines of ALL titans'],'i':0},
+'Explosive Fortune':{'r':'mythic','t':'Support','s':{'Conserve_Chance':{'Base':5,'Increment':0.25},'TS_Chance':{'Base':5,'Increment':0.25}},'e':['{TS_Chance} chance to regain 1 spear per kill'],'i':1},
+'Unwavering Belief':{'r':'mythic','t':'Support','s':{'Skill_Cooldown_Seconds':{'Base':1.5,'Increment':0.05},'Seconds':{'Base':5,'Increment':0.5},'Skill_Increase':{'Base':2,'Increment':-0.05}},'e':['ALL party members\' SKILL CD reduced by {Skill_Cooldown_Seconds} per kill','SKILL CD is multiplied by {Skill_Increase}x'],'i':0},
+'Mankind\'s Strongest':{'r':'divine','t':'Body','s':{'ODM_All':{'Base':20,'Increment':1.5},'Speed':{'Base':45,'Increment':-2.5},'Durability_Chance':{'Base':10,'Increment':0.5},'Buff':{'Base':10,'Increment':0.5},'Bleed_Damage':{'Base':15,'Increment':1.5},'Hook_Speed':{'Base':30,'Increment':1}},'e':['ALL ODM stats increase by {ODM_All}','Deal maximum DAMAGE with {Speed} of your maximum SPEED','Every 3 critical hits recovers {Durability_Chance} BLADE DURABILITY','Every 10s, alternate between +{Buff} DAMAGE/CRIT DAMAGE','Every hit with ODM does {Bleed_Damage} BLEED DAMAGE'],'i':1},
+'Sanguine Destroyer':{'r':'divine','t':'Body','s':{'Spear_Count':{'Base':4,'Increment':0.4},'Conserve_Chance':{'Base':10,'Increment':0.5},'TS_All':{'Base':20,'Increment':1.5},'Self_Damage':{'Base':30,'Increment':1}},'e':['ALL TS stats increase by {TS_All}','Explosions deal {Self_Damage} less self DAMAGE','Spears no longer have recoil when fired','Every hit with TS inflicts CORROSION'],'i':1},
+'Avatar of Ymir':{'r':'divine','t':'Body','s':{'Shift':{'Base':4,'Increment':0.3},'Awakening_Bar':{'Base':35,'Increment':2},'Aggro_Range':{'Base':175,'Increment':7.5},'Shifter_All':{'Base':20,'Increment':1.5},'Shift_Damage':{'Base':30,'Increment':2.5}},'e':['You can shift at 60.0% Awakening Bar','Maximum shifts increase by {Shift}','Awakening Bar fills {Awakening_Bar} faster','Aggro range increases by {Aggro_Range}m','ALL TITAN stats increase by {Shifter_All}','Shifting deals {Shift_Damage} DAMAGE to titans within the area','Every 3 hits in titan form inflicts FEAR'],'i':1},
+'Godforged':{'r':'divine','t':'Offense','s':{'Strike':{'Base':3,'Increment':0.3},'ODM_Damage':{'Base':45,'Increment':2},'Blade_Durability':{'Base':25,'Increment':1.5},'Crit_Damage':{'Base':30,'Increment':2},'Crit_Chance':{'Base':15,'Increment':0.5},'Buff':{'Base':5,'Increment':0.1}},'e':['Can now hit {Strike} more limbs at once','Each hit increases DAMAGE/CRIT DAMAGE by {Buff}, up to 5 stacks, resetting after 5s without a hit'],'i':1},
+'Stormwrath':{'r':'divine','t':'Offense','s':{'Shifter_Damage':{'Base':50,'Increment':1.5},'Punching_Speed':{'Base':15,'Increment':1},'Skill_Cooldown_Reduction':{'Base':20,'Increment':1},'Shifter_All_2':{'Base':15,'Increment':1},'Buff':{'Base':10,'Increment':1}},'e':['ALL TITAN stats increase by {Shifter_All_2} for 20s after shifting','Using a skill grants {Buff} DAMAGE for 5s'],'i':1},
+'Eternal':{'r':'divine','t':'Defense','s':{'Health':{'Base':150,'Increment':5},'Damage_Reduction':{'Base':35,'Increment':1},'Injury_Chance':{'Base':25,'Increment':1.5},'Input':{'Base':1,'Increment':0.1},'Awakening_Bar_Cost':{'Base':35,'Increment':-1},'Stack_Damage':{'Base':5,'Increment':2},'Stack_Damage_Cap':{'Base':50,'Increment':5}},'e':['Escape grabs with {Input} less input(s)','Ignore 1 killing blow at the cost of {Awakening_Bar_Cost} Awakening Bar','Getting hit grants +{Stack_Damage} DAMAGE to your next hit, stacking up to {Stack_Damage_Cap}'],'i':1},
+'Foresight':{'r':'divine','t':'Defense','s':{'Ignore':{'Base':4,'Increment':0.2},'Dodge_Chance':{'Base':10,'Increment':1},'Buff':{'Base':20,'Increment':1.5},'Buff_Resistance':{'Base':15,'Increment':1.5}},'e':['Ignore up to {Ignore} injury(s)','Automatically escape grabs','{Dodge_Chance} chance to dodge an incoming attack','Skills lose their I-Frames, but deal {Buff} more DAMAGE, grant knockback immunity and {Buff_Resistance} DAMAGE RESISTANCE whilst being used','Receiving a killing blow whilst using a skill does not kill you'],'i':0},
+'Branching Paths':{'r':'divine','t':'Support','s':{'Ammo_Chance':{'Base':4,'Increment':0.4},'Ally_Damage':{'Base':0.3,'Increment':0.02},'Ally_Regenerate':{'Base':2.5,'Increment':0.15},'Ally_Regenerate_3':{'Base':2,'Increment':0.1}},'e':['ALL party members\' have a {Ammo_Chance} chance to regain 1 blade segment/spear per kill','ALL party members\' DAMAGE increases by {Ally_Damage} per kill, up to 30.0%','ALL party members\' Gas Bar increases by {Ally_Regenerate} per kill','ALL party members\' HEALTH increases by {Ally_Regenerate_3} per kill','You can see the outlines of ALL titans'],'i':0},
+'Wings of Freedom':{'r':'divine','t':'Support','s':{'ODM_Range':{'Base':30,'Increment':1},'ODM_Speed':{'Base':25,'Increment':1},'ODM_Control':{'Base':30,'Increment':1},'ODM_Gas':{'Base':20,'Increment':1},'All':{'Base':10,'Increment':0.5},'Boost_Dashes':{'Base':1,'Increment':0}},'e':['ALL ODM stats increase by {All}','Dashes have 15.0% more speed, phase through titans and have I-Frames','Boost Dash increases by {Boost_Dashes} and dashing consumes 25.0% less gas'],'i':1},
+'15th Commander':{'r':'divine','t':'Support','s':{'Support_Increase':{'Base':1.6,'Increment':0.04},'Flare_Cap':{'Base':5,'Increment':0.5}},'e':['Flares and orders have their cooldowns halved, and their effects multiplied by {Support_Increase}x','Flares force titans to drop any grabbed players, mark up to {Flare_Cap} more titans and inflict FEAR','Orders can now be used mid-air','Flares and orders now cover the entire map'],'i':0}
+},
+ltags:['K','J','I','H','G','F','E','D','C','B','A'],
+odds:{'Easy':{'Common':95.7,'Rare':4,'Epic':0.3},'Normal':{'Common':91.4,'Rare':8,'Epic':0.6},'Hard':{'Common':82.5,'Rare':16,'Epic':1.2,'Legendary':0.3},'Severe':{'Common':65,'Rare':32,'Epic':2.4,'Legendary':0.6},'Aberrant':{'Rare':93.8,'Epic':4.8,'Legendary':1.2,'Mythic':0.2},'Freedom':{'Epic':95.425,'Legendary':3.6,'Mythic':0.6,'Divine':0.375}},
+gold:{'Easy':[44,875],'Normal':[128,2550],'Hard':[280,7000],'Severe':[413,16500],'Aberrant':[800,40000],'Freedom':[2090,110000]},
+xp:{'Easy':[15,350],'Normal':[50,1020],'Hard':[90,2300],'Severe':[105,4125],'Aberrant':[160,8000],'Freedom':[380,20000]},
+bp:{'Easy':10,'Normal':20,'Hard':35,'Severe':60,'Aberrant':100,'Freedom':175},
+maps:{'Missions':{'Shiganshina':['Skirmish','Breach','Random'],'Trost':['Skirmish','Protect','Random'],'Outskirts':['Skirmish','Escort','Random'],'Forest':['Skirmish','Guard','Random'],'Utgard':['Skirmish','Defend','Random'],'Docks':['Skirmish','Stall','Random'],'Stohess':['Skirmish','Random'],'Chapel':['Skirmish','Random']},'Raids':{'Shiganshina':['Armored Titan','Colossal Titan'],'Trost':['Attack Titan'],'Stohess':['Female Titan']},'Waves':{'Trost':['Waves']}},
+drops:{'Shiganshina':{'Easy':{'Blood Vial':0.14},'Normal':{'Blood Vial':0.28},'Hard':{'Kitsune Mask':0.24,'Blood Vial':0.42},'Severe':{'Kitsune Mask':0.32,'Blood Vial':0.56},'Aberrant':{'Slime Pal':0.1,'Kitsune Mask':0.4,'Blood Vial':0.7},'Freedom':{'Slime Pal':0.3,'Kitsune Mask':0.48,'Blood Vial':0.84}},'Trost':{'Easy':{'Recon Visor':0.3},'Normal':{'Recon Visor':0.6},'Hard':{'Shogun\'s Helm':0.24,'Recon Visor':0.9},'Severe':{'Shogun\'s Helm':0.32,'Recon Visor':1.2},'Aberrant':{'Slime Pal':0.1,'Shogun\'s Helm':0.4,'Recon Visor':1.5},'Freedom':{'Slime Pal':0.3,'Shogun\'s Helm':0.48,'Recon Visor':1.8}},'Outskirts':{'Easy':{'Midnight Mask':0.3},'Normal':{'Midnight Mask':0.6},'Hard':{'Grimmjow\'s Mask':0.24,'Midnight Mask':0.9},'Severe':{'Grimmjow\'s Mask':0.32,'Midnight Mask':1.2},'Aberrant':{'Slime Pal':0.1,'Grimmjow\'s Mask':0.4,'Midnight Mask':1.5},'Freedom':{'Slime Pal':0.3,'Grimmjow\'s Mask':0.48,'Midnight Mask':1.8}},'Forest':{'Easy':{'Mushroom Hat':0.14},'Normal':{'Mushroom Hat':0.28},'Hard':{'Warrior\'s Medallion':0.24,'Mushroom Hat':0.42},'Severe':{'Warrior\'s Medallion':0.32,'Mushroom Hat':0.56},'Aberrant':{'Slime Pal':0.1,'Warrior\'s Medallion':0.4,'Mushroom Hat':0.7},'Freedom':{'Slime Pal':0.3,
+'Warrior\'s Medallion':0.48,'Mushroom Hat':0.84}},'Utgard':{'Easy':{'Kitsune Ribbon':0.14,'Wizard Hat':0.3},'Normal':{'Kitsune Ribbon':0.28,'Wizard Hat':0.6},'Hard':{'Kitsune Ribbon':0.42,'Wizard Hat':0.9},'Severe':{'Kitsune Ribbon':0.56,'Wizard Hat':1.2},'Aberrant':{'Slime Pal':0.1,'Kitsune Ribbon':0.7,'Wizard Hat':1.5},'Freedom':{'Slime Pal':0.3,'Kitsune Ribbon':0.84,'Wizard Hat':1.8}},'Docks':{'Easy':{'Regiment Cloak (Green)':0.3},'Normal':{'Regiment Cloak (Green)':0.6},'Hard':{'Regiment Cloak (Black)':0.24,'Regiment Cloak (Green)':0.9},'Severe':{'Regiment Cloak (Black)':0.32,'Regiment Cloak (Green)':1.2},'Aberrant':{'Slime Pal':0.1,'Regiment Cloak (Black)':0.4,'Regiment Cloak (Green)':1.5},'Freedom':{'Slime Pal':0.3,'Regiment Cloak (Black)':0.48,'Regiment Cloak (Green)':1.8}},'Stohess':{'Easy':{'Bowler Hat (Black)':0.3},'Normal':{'Bowler Hat (Black)':0.6},'Hard':{'Bowler Hat (White)':0.24,'Bowler Hat (Black)':0.9},'Severe':{'Bowler Hat (White)':0.32,'Bowler Hat (Black)':1.2},'Aberrant':{'Slime Pal':0.1,'Bowler Hat (White)':0.4,'Bowler Hat (Black)':1.5},'Freedom':{'Slime Pal':0.3,'Bowler Hat (White)':0.48,'Bowler Hat (Black)':1.8}},'Chapel':{'Easy':{'Altar Chains':0.3},'Normal':{'Altar Chains':0.6},
+'Hard':{'Hardened Shield':0.24,'Altar Chains':0.9},'Severe':{'Hardened Shield':0.32,'Altar Chains':1.2},'Aberrant':{'Slime Pal':0.1,'Hardened Shield':0.4,'Altar Chains':1.5},'Freedom':{'Slime Pal':0.3,'Hardened Shield':0.48,'Altar Chains':1.8}}},
+ddrops:{'Easy':{},'Normal':{},'Hard':{},'Severe':{'Memory Scroll':2},'Aberrant':{'Memory Scroll':5,'Serum':0.05},'Freedom':{'Memory Scroll':15,'Serum':0.15}},
+raids:{'Trost':{'Free':{'Hard':{'Common Perk':[64.8,0],'Rare Perk':[30,0],'Journal':[0.6,0],'Hardened Blade':[1,0],'Epic Perk':[1.2,1],'Emperor\'s Key':[0.3,1],'Key':[0.48,1],'Lantern':[0.48,1],'Celestial':[0.2,1],'Herbal Magic':[0.2,1],'Legendary Perk':[0.3,1],'Attack Shard':[0.05,1],'Cloak':[0.12,1],'Balance':[0.1,1],'Duality':[0.1,1],'Attack Serum':[0.03,1],'Scarf':[0.02,1],'Attack Scars':[0.02,1]},'Severe':{'Common Perk':[48.16,0],'Rare Perk':[40,0],'Journal':[1.5,0],'Hardened Blade':[2,0],'Epic Perk':[2.4,1],'Emperor\'s Key':[0.9,1],'Key':[1.2,1],'Lantern':[1.2,1],'Celestial':[0.4,1],'Herbal Magic':[0.4,1],'Legendary Perk':[0.6,1],'Attack Shard':[0.15,1],'Cloak':[0.3,1],'Balance':[0.2,1],'Duality':[0.2,1],'Mythic Perk':[0.2,1],'Attack Serum':[0.09,1],'Scarf':[0.05,1],'Attack Scars':[0.05,1]},'Aberrant':{'Rare Perk':[73,0],'Journal':[3,0],'Hardened Blade':[5,0],'Epic Perk':[4.8,1],'Emperor\'s Key':[3,1],'Key':[2.4,1],'Lantern':[2.4,1],'Celestial':[1,1],'Herbal Magic':[1,1],'Legendary Perk':[1.2,1],'Attack Shard':[0.5,1],'Cloak':[0.6,1],'Balance':[0.5,1],'Duality':[0.5,1],'Mythic Perk':[0.4,1],'Attack Serum':[0.2,1],'Scarf':[0.2,1],'Attack Scars':[0.2,1],'Mythic Vessel':[0.1,1]},
+'Freedom':{'Journal':[3,0],'Hardened Blade':[5,0],'Epic Perk':[48.55,0],'Emperor\'s Key':[9,1],'Key':[7.2,1],'Lantern':[7.2,1],'Celestial':[3,1],'Herbal Magic':[3,1],'Legendary Perk':[3.6,1],'Attack Shard':[1.5,1],'Cloak':[1.8,1],'Balance':[1.5,1],'Duality':[1.5,1],'Mythic Perk':[1.2,1],'Attack Serum':[0.6,1],'Scarf':[0.6,1],'Attack Scars':[0.6,1],'Mythic Vessel':[0.3,1],'Divine Fragment':[0.75,1],'Primordial Devil':[0.1,1]}},'Premium':{'Hard':{'Common Perk':[37.17,0],'Rare Perk':[35,0],'Journal':[1.2,0],'Hardened Blade':[2,0],'Epic Perk':[20.43,1],'Key':[0.96,1],'Lantern':[0.96,1],'Celestial':[0.4,1],'Herbal Magic':[0.4,1],'Legendary Perk':[0.6,1],'Attack Shard':[0.1,1],'Cloak':[0.24,1],'Balance':[0.2,1],'Duality':[0.2,1],'Attack Serum':[0.06,1],'Scarf':[0.04,1],'Attack Scars':[0.04,1]},'Severe':{'Common Perk':[15.21,0],'Rare Perk':[35,0],'Journal':[3,0],'Hardened Blade':[4,0],'Epic Perk':[32.71,1],'Key':[2.4,1],'Lantern':[2.4,1],'Celestial':[0.8,1],'Herbal Magic':[0.8,1],'Legendary Perk':[1.2,1],'Attack Shard':[0.3,1],'Cloak':[0.6,1],'Balance':[0.4,1],'Duality':[0.4,1],'Mythic Perk':[0.4,1],'Attack Serum':[0.18,1],'Scarf':[0.1,1],'Attack Scars':[0.1,1]},'Aberrant':{'Rare Perk':[13,
+0],'Journal':[6,0],'Hardened Blade':[10,0],'Epic Perk':[48.8,0],'Key':[4.8,1],'Lantern':[4.8,1],'Celestial':[2,1],'Herbal Magic':[2,1],'Legendary Perk':[2.4,1],'Attack Shard':[1,1],'Cloak':[1.2,1],'Balance':[1,1],'Duality':[1,1],'Mythic Perk':[0.8,1],'Attack Serum':[0.4,1],'Scarf':[0.3,1],'Attack Scars':[0.3,1],'Mythic Vessel':[0.2,1]},'Freedom':{'Journal':[6,0],'Hardened Blade':[10,0],'Epic Perk':[15.7,1],'Key':[14.4,1],'Lantern':[14.4,1],'Celestial':[6,1],'Herbal Magic':[6,1],'Legendary Perk':[7.2,1],'Attack Shard':[3,1],'Cloak':[3.6,1],'Balance':[3,1],'Duality':[3,1],'Mythic Perk':[2.4,1],'Attack Serum':[1.2,1],'Scarf':[0.9,1],'Attack Scars':[0.9,1],'Mythic Vessel':[0.6,1],'Divine Fragment':[1.5,1],'Primordial Devil':[0.2,1]}}},'Shiganshina':{'Free':{'Hard':{'Common Perk':[64.8,0],'Rare Perk':[30.6,0],'Marleyan Patch':[1,0],'Epic Perk':[1.2,1],'Emperor\'s Key':[0.3,1],'Backpack':[0.96,1],'Abyssion':[0.4,1],'Legendary Perk':[0.3,1],'Armored Shard':[0.05,1],'Rifle':[0.12,1],'Young Reiner\'s Attire':[0.1,1],'Digital Fracture':[0.1,1],'Armored Serum':[0.03,1],'Warrior\'s Armband':[0.02,1],'Armored Scars':[0.02,1]},'Severe':{'Common Perk':[48.16,0],'Rare Perk':[41.5,0],'Marleyan Patch':[2,
+0],'Epic Perk':[2.4,1],'Emperor\'s Key':[0.9,1],'Backpack':[2.4,1],'Abyssion':[0.8,1],'Legendary Perk':[0.6,1],'Armored Shard':[0.15,1],'Rifle':[0.3,1],'Young Reiner\'s Attire':[0.2,1],'Digital Fracture':[0.2,1],'Mythic Perk':[0.2,1],'Armored Serum':[0.09,1],'Warrior\'s Armband':[0.05,1],'Armored Scars':[0.05,1]},'Aberrant':{'Rare Perk':[76,0],'Marleyan Patch':[5,0],'Epic Perk':[4.8,1],'Emperor\'s Key':[3,1],'Backpack':[4.8,1],'Abyssion':[2,1],'Legendary Perk':[1.2,1],'Armored Shard':[0.5,1],'Rifle':[0.6,1],'Young Reiner\'s Attire':[0.5,1],'Digital Fracture':[0.5,1],'Mythic Perk':[0.4,1],'Armored Serum':[0.2,1],'Warrior\'s Armband':[0.2,1],'Armored Scars':[0.2,1],'Mythic Vessel':[0.1,1]},'Freedom':{'Marleyan Patch':[5,0],'Epic Perk':[51.55,0],'Emperor\'s Key':[9,1],'Backpack':[14.4,1],'Abyssion':[6,1],'Legendary Perk':[3.6,1],'Armored Shard':[1.5,1],'Rifle':[1.8,1],'Young Reiner\'s Attire':[1.5,1],'Digital Fracture':[1.5,1],'Mythic Perk':[1.2,1],'Armored Serum':[0.6,1],'Warrior\'s Armband':[0.6,1],'Armored Scars':[0.6,1],'Mythic Vessel':[0.3,1],'Divine Fragment':[0.75,1],'Impenetrable Shield':[0.1,1]}},'Premium':{'Hard':{'Common Perk':[37.17,0],'Rare Perk':[36.2,0],'Marleyan Patch':[2,
+0],'Epic Perk':[20.43,1],'Backpack':[1.92,1],'Abyssion':[0.8,1],'Legendary Perk':[0.6,1],'Armored Shard':[0.1,1],'Rifle':[0.24,1],'Young Reiner\'s Attire':[0.2,1],'Digital Fracture':[0.2,1],'Armored Serum':[0.06,1],'Warrior\'s Armband':[0.04,1],'Armored Scars':[0.04,1]},'Severe':{'Common Perk':[15.21,0],'Rare Perk':[38,0],'Marleyan Patch':[4,0],'Epic Perk':[32.71,1],'Backpack':[4.8,1],'Abyssion':[1.6,1],'Legendary Perk':[1.2,1],'Armored Shard':[0.3,1],'Rifle':[0.6,1],'Young Reiner\'s Attire':[0.4,1],'Digital Fracture':[0.4,1],'Mythic Perk':[0.4,1],'Armored Serum':[0.18,1],'Warrior\'s Armband':[0.1,1],'Armored Scars':[0.1,1]},'Aberrant':{'Rare Perk':[19,0],'Marleyan Patch':[10,0],'Epic Perk':[48.8,0],'Backpack':[9.6,1],'Abyssion':[4,1],'Legendary Perk':[2.4,1],'Armored Shard':[1,1],'Rifle':[1.2,1],'Young Reiner\'s Attire':[1,1],'Digital Fracture':[1,1],'Mythic Perk':[0.8,1],'Armored Serum':[0.4,1],'Warrior\'s Armband':[0.3,1],'Armored Scars':[0.3,1],'Mythic Vessel':[0.2,1]},'Freedom':{'Marleyan Patch':[10,0],'Epic Perk':[21.7,0],'Backpack':[28.8,1],'Abyssion':[12,1],'Legendary Perk':[7.2,1],'Armored Shard':[3,1],'Rifle':[3.6,1],'Young Reiner\'s Attire':[3,1],'Digital Fracture':[3,1],
+'Mythic Perk':[2.4,1],'Armored Serum':[1.2,1],'Warrior\'s Armband':[0.9,1],'Armored Scars':[0.9,1],'Mythic Vessel':[0.6,1],'Divine Fragment':[1.5,1],'Impenetrable Shield':[0.2,1]}}},'Stohess':{'Free':{'Hard':{'Common Perk':[64.8,0],'Rare Perk':[30.6,0],'Blazing Veil':[1,0],'Epic Perk':[1.2,1],'Emperor\'s Key':[0.3,1],'Ring':[0.91,1],'Young Annie\'s Attire':[0.15,1],'Young Annie\'s Rain Poncho':[0.15,1],'Blue Lightning':[0.15,1],'Legendary Perk':[0.3,1],'Female Shard':[0.05,1],'Hoodie':[0.12,1],'Fractured Surge':[0.2,1],'Female Serum':[0.03,1],'Crystal Necklace':[0.02,1],'Female Scars':[0.02,1]},'Severe':{'Common Perk':[48.16,0],'Rare Perk':[41.5,0],'Blazing Veil':[2,0],'Epic Perk':[2.4,1],'Emperor\'s Key':[0.9,1],'Ring':[2.3,1],'Young Annie\'s Attire':[0.3,1],'Young Annie\'s Rain Poncho':[0.3,1],'Blue Lightning':[0.3,1],'Legendary Perk':[0.6,1],'Female Shard':[0.15,1],'Hoodie':[0.3,1],'Fractured Surge':[0.4,1],'Mythic Perk':[0.2,1],'Female Serum':[0.09,1],'Crystal Necklace':[0.05,1],'Female Scars':[0.05,1]},'Aberrant':{'Rare Perk':[76,0],'Blazing Veil':[5,0],'Epic Perk':[4.8,1],'Emperor\'s Key':[3,1],'Ring':[4.7,1],'Young Annie\'s Attire':[0.7,1],'Young Annie\'s Rain Poncho':[0.7,1],
+'Blue Lightning':[0.7,1],'Legendary Perk':[1.2,1],'Female Shard':[0.5,1],'Hoodie':[0.6,1],'Fractured Surge':[1,1],'Mythic Perk':[0.4,1],'Female Serum':[0.2,1],'Crystal Necklace':[0.2,1],'Female Scars':[0.2,1],'Mythic Vessel':[0.1,1]},'Freedom':{'Blazing Veil':[5,0],'Epic Perk':[51.55,0],'Emperor\'s Key':[9,1],'Ring':[14.1,1],'Young Annie\'s Attire':[2.1,1],'Young Annie\'s Rain Poncho':[2.1,1],'Blue Lightning':[2.1,1],'Legendary Perk':[3.6,1],'Female Shard':[1.5,1],'Hoodie':[1.8,1],'Fractured Surge':[3,1],'Mythic Perk':[1.2,1],'Female Serum':[0.6,1],'Crystal Necklace':[0.6,1],'Female Scars':[0.6,1],'Mythic Vessel':[0.3,1],'Divine Fragment':[0.75,1],'Scarlet Blossom':[0.1,1]}},'Premium':{'Hard':{'Common Perk':[37.17,0],'Rare Perk':[36.2,0],'Blazing Veil':[2,0],'Epic Perk':[20.43,1],'Ring':[1.82,1],'Young Annie\'s Attire':[0.3,1],'Young Annie\'s Rain Poncho':[0.3,1],'Blue Lightning':[0.3,1],'Legendary Perk':[0.6,1],'Female Shard':[0.1,1],'Hoodie':[0.24,1],'Fractured Surge':[0.4,1],'Female Serum':[0.06,1],'Crystal Necklace':[0.04,1],'Female Scars':[0.04,1]},'Severe':{'Common Perk':[15.21,0],'Rare Perk':[38,0],'Blazing Veil':[4,0],'Epic Perk':[32.71,1],'Ring':[4.6,1],'Young Annie\'s Attire':[0.6,
+1],'Young Annie\'s Rain Poncho':[0.6,1],'Blue Lightning':[0.6,1],'Legendary Perk':[1.2,1],'Female Shard':[0.3,1],'Hoodie':[0.6,1],'Fractured Surge':[0.8,1],'Mythic Perk':[0.4,1],'Female Serum':[0.18,1],'Crystal Necklace':[0.1,1],'Female Scars':[0.1,1]},'Aberrant':{'Rare Perk':[19,0],'Blazing Veil':[10,0],'Epic Perk':[48.8,0],'Ring':[9.4,1],'Young Annie\'s Attire':[1.4,1],'Young Annie\'s Rain Poncho':[1.4,1],'Blue Lightning':[1.4,1],'Legendary Perk':[2.4,1],'Female Shard':[1,1],'Hoodie':[1.2,1],'Fractured Surge':[2,1],'Mythic Perk':[0.8,1],'Female Serum':[0.4,1],'Crystal Necklace':[0.3,1],'Female Scars':[0.3,1],'Mythic Vessel':[0.2,1]},'Freedom':{'Blazing Veil':[10,0],'Epic Perk':[21.7,0],'Ring':[28.2,1],'Young Annie\'s Attire':[4.2,1],'Young Annie\'s Rain Poncho':[4.2,1],'Blue Lightning':[4.2,1],'Legendary Perk':[7.2,1],'Female Shard':[3,1],'Hoodie':[3.6,1],'Fractured Surge':[6,1],'Mythic Perk':[2.4,1],'Female Serum':[1.2,1],'Crystal Necklace':[0.9,1],'Female Scars':[0.9,1],'Mythic Vessel':[0.6,1],'Divine Fragment':[1.5,1],'Scarlet Blossom':[0.2,1]}}},'Shiganshina 2':{'Free':{'Aberrant':{'Rare Perk':[19.15,0],'Mushroom Cloud':[5,0],'Superheated':[5,0],'Epic Perk':[45.8,0],'Emperor\'s Key':[3,
+1],'Sleeping Mask':[9.6,1],'Aspiring Warrior\'s Attire':[4,1],'Legendary Perk':[2.4,1],'Colossal Shard':[1,1],'Sweater':[1.2,1],'Atomic Bomb':[2,1],'Mythic Perk':[0.8,1],'Colossal Serum':[0.1,1],'Scorched Cloak':[0.4,1],'Colossal Scars':[0.4,1],'Mythic Vessel':[0.15,1]},'Freedom':{'Mushroom Cloud':[5,0],'Superheated':[5,0],'Epic Perk':[14.025,0],'Emperor\'s Key':[9,1],'Sleeping Mask':[28.35,1],'Aspiring Warrior\'s Attire':[12,1],'Legendary Perk':[7.2,1],'Colossal Shard':[3,1],'Sweater':[3.6,1],'Atomic Bomb':[6,1],'Mythic Perk':[2.4,1],'Colossal Serum':[0.3,1],'Scorched Cloak':[1.2,1],'Colossal Scars':[1.2,1],'Mythic Vessel':[0.45,1],'Divine Fragment':[1.125,1],'Atomic Armageddon':[0.15,1]}},'Premium':{'Aberrant':{'Mushroom Cloud':[7.5,0],'Superheated':[7.5,0],'Epic Perk':[51.8,0],'Sleeping Mask':[14.4,1],'Aspiring Warrior\'s Attire':[6,1],'Legendary Perk':[3.6,1],'Colossal Shard':[1.5,1],'Sweater':[1.8,1],'Atomic Bomb':[3,1],'Mythic Perk':[1.2,1],'Colossal Serum':[0.2,1],'Scorched Cloak':[0.6,1],'Colossal Scars':[0.6,1],'Mythic Vessel':[0.3,1]},'Freedom':{'Mushroom Cloud':[7.5,0],'Superheated':[7.5,0],'Sleeping Mask':[30.05,1],'Aspiring Warrior\'s Attire':[14,1],'Legendary Perk':[10.8,
+1],'Colossal Shard':[4.5,1],'Sweater':[5.4,1],'Atomic Bomb':[9,1],'Mythic Perk':[3.6,1],'Colossal Serum':[0.6,1],'Scorched Cloak':[1.8,1],'Colossal Scars':[1.8,1],'Mythic Vessel':[0.9,1],'Divine Fragment':[2.25,1],'Atomic Armageddon':[0.3,1]}}}},
+pass:{'end':1803772800,'weeks':[[1792972800,[['Week 1.1','Teamwork_Missions','Forest',1000],['Week 1.2','Currency','Outskirts',1000],['Week 1.3','Enhance_Perks','',1000],['Week 1.4','Total_Damage','Shiganshina',1000],['Week 1.5','Obtain_Perks','',1000]]],[1793577600,[['Week 2.1','Obtain_Perks','',1000],['Week 2.2','Injure_Titans','Trost',1000],['Week 2.3','Enhance_Perks','',1000],['Week 2.4','Teamwork_Missions','Shiganshina',1000],['Week 2.5','Missions_Completed','Outskirts',1000]]],[1794182400,[['Week 3.1','Teamwork_Missions','',1000],['Week 3.2','Total_Damage','Shiganshina',1000],['Week 3.3','Missions_Completed','Utgard',1000],['Week 3.4','Help_Players','Docks',1000],['Week 3.5','Obtain_Perks','',1000]]],[1794787200,[['Week 4.1','Currency','Docks',1000],['Week 4.2','Injure_Titans','',1000],['Week 4.3','Reroll_Stats','',1000],['Week 4.4','Teamwork_Missions','Stohess',1000],['Week 4.5','Missions_Completed','Forest',1000]]],[1795392000,[['Week 5.1','Injure_Titans','Docks',1000],['Week 5.2','Help_Players','',1000],['Week 5.3','Obtain_Perks','',1000],['Week 5.4','Skill_Usage','Stohess',1000],['Week 5.5','Missions_Completed','Outskirts',1000]]],[1795996800,[['Week 6.1','Critical_Hits',
+'Chapel',1000],['Week 6.2','Reroll_Stats','',1000],['Week 6.3','Kill_Titans','Forest',1000],['Week 6.4','Help_Players','',1000],['Week 6.5','Missions_Completed','Utgard',1000]]],[1796601600,[['Week 7.1','Critical_Hits','Chapel',1000],['Week 7.2','Teamwork_Missions','',1000],['Week 7.3','Skill_Usage','Forest',1000],['Week 7.4','Injure_Titans','Stohess',1000],['Week 7.5','Total_Damage','Utgard',1000]]],[1797206400,[['Week 8.1','Enhance_Perks','',1000],['Week 8.2','Critical_Hits','Docks',1000],['Week 8.3','Teamwork_Missions','Utgard',1000],['Week 8.4','Currency','Trost',1000],['Week 8.5','Injure_Titans','Outskirts',1000]]],[1797811200,[['Week 9.1','Kill_Titans','',1000],['Week 9.2','Total_Damage','Stohess',1000],['Week 9.3','Teamwork_Missions','',1000],['Week 9.4','Critical_Hits','Trost',1000],['Week 9.5','Currency','Chapel',1000]]],[1798416000,[['Week 10.1','Reroll_Stats','',1000],['Week 10.2','Skill_Usage','',1000],['Week 10.3','Total_Damage','Chapel',1000],['Week 10.4','Missions_Completed','Trost',1000],['Week 10.5','Raids_Completed','Shiganshina',1000]]]],'amounts':{'Help_Players':[25,50,0],'Skill_Usage':[150,250,0],'Injure_Titans':[80,140,0],'Kill_Titans':[450,600,0],'Missions_Completed':[30,
+50,0],'Teamwork_Missions':[15,25,0],'Critical_Hits':[30,45,0],'Total_Damage':[450,650,1],'Currency':[15,25,1],'Obtain_Perks':[30,50,0],'Enhance_Perks':[10,20,0],'Raids_Completed':[3,6,0],'Reroll_Stats':[10,20,0]},'tiers':[['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['2x Gold Boost [30m]',1,0,'2x Luck Boost [30m]',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Spins',20,0,'Emperor\'s Key',10,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['2x XP Boost [30m]',1,0,'2x Gold Boost [30m]',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Scout Fashion [2]',2,0,'Scout Fashion [2]',3,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Kitsune ODM Set',1,0,'Kitsune TS Set',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Memory Scroll',4,0,'Spins',30,0],['Gems',250,0,'Gems',
+500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['2x Luck Boost [30m]',1,0,'2x XP Boost [30m]',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Spins',20,0,'Memory Scroll',8,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['2x XP Boost [30m]',1,0,'2x Gold Boost [30m]',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Phoenix ODM Set',1,0,'Phoenix TS Set',1,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['2x XP Boost [30m]',1,0,'2x Luck Boost [30m]',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Emperor\'s Key',5,0,'Spins',30,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Anime All-Stars [5]',2,0,'Anime All-Stars [5]',3,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,
+0,'Gems',500,0],['Spins',20,0,'Memory Scroll',8,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Lucky Spins',1,0,'Wendigo',1,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['2x Luck Boost [30m]',1,0,'2x Gold Boost [30m]',1,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Anime All-Stars [6]',2,0,'Anime All-Stars [6]',3,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Blade Burst [2]',2,0,'Blade Burst [2]',3,0],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Emperor\'s Key',5,0,'Spins',30,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Gold',0,0.35,'Gold',0,0.7],['Gems',250,0,'Gems',500,0],['Lucky Spins',1,0,'Cthulhu',1,0],['Gems',500,0,'Drowned Prophet',1,0],['Gems',500,0,'Divine Child',1,0],['Gems',500,0,'Primordial One',1,0],['Gems',500,0,'World Eater',1,0]]},
+qtext:{'Missions_Completed':'Complete {x} missions','Raids_Completed':'Complete {x} raids','Critical_Hits':'Land {x} critical hits','Damage':'Deal {x} damage in a hit','Currency':'Earn {x} Gold in total','Help_Players':'Save {x} players from being eaten','Injure_Titans':'Wound {x} limbs of titans','Kill_Titans':'Slay {x} titans','Level_Up':'Reach level {x}','Prestige':'Ascend to Prestige {x}','Playtime':'Play for {x} hours','Shift':'Execute {x} titan shifts','Skill_Usage':'Utilize skills {x} times','Teamwork_Missions':'Play {x} matches with players','Obtain_Perks':'Obtain {x} perks','Enhance_Perks':'Enhance {x} perks','Total_Damage':'Accumulate {x} total damage','Reroll_Stats':'Reroll {x} artifact stats','ThunderSpear_Towers':'Create {x} watch towers in Outskirts','ThunderSpear_Escort':'Escort {x} horse carriages in Outskirts','ThunderSpear_IceBurst':'Kill {x} Ice Burst Titans (Variant) in Utgard','ThunderSpear_Supplies':'Retrieve {x} Supply Crates in Forest','ThunderSpear_DefendSupplies':'Defend the Supply Crates in Forest'},
+skill:[1850,1.063]
+};
+    )"
+}
+
