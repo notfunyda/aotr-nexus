@@ -90,7 +90,7 @@ DetectHiddenWindows true
 
 ; Raise this when the file changes: a running Nexus with "Update alerts" on
 ; sees the new number, checks the file and asks to reload itself.
-NexusVersion := "1.625"
+NexusVersion := "1.626"
 
 ; GitHub repository (owner/name) whose releases Nexus checks for updates
 NexusRepo := "notfunyda/aotr-nexus"
@@ -1455,7 +1455,9 @@ class Nexus {
         rd.finished := true
         rare := [], wish := []
         for r in rd.rewards {
-            it := this.items.Has(r.id) ? this.items[r.id] : {name: "Item", type: "other"}
+            if !this.items.Has(r.id)
+                continue                      ; deleted: not tracked
+            it := this.items[r.id]
             if IsCurrency(it.type)
                 continue
             nm := (r.HasOwnProp("name") && r.name != "") ? r.name : it.name
@@ -1561,7 +1563,7 @@ class Nexus {
     Unnamed(rd) {
         out := []
         for i, r in rd.rewards
-            if (r.name = "" && !this.KnownIcon(r.id))
+            if (r.name = "" && this.items.Has(r.id) && !this.KnownIcon(r.id))
                 out.Push(i)
         return out
     }
@@ -1681,7 +1683,7 @@ class Nexus {
         m := this.CursorPos()
         hit := 0
         for i, r in rd.rewards {
-            if (r.name = "" && !this.KnownIcon(r.id) && m[1] >= r.sx && m[1] < r.sx + r.ss && m[2] >= r.sy && m[2] < r.sy + r.ss) {
+            if (r.name = "" && this.items.Has(r.id) && !this.KnownIcon(r.id) && m[1] >= r.sx && m[1] < r.sx + r.ss && m[2] >= r.sy && m[2] < r.sy + r.ss) {
                 hit := i
                 break
             }
@@ -1815,6 +1817,8 @@ class Nexus {
             rarity := RarityOf(SlotBar(d, sl))
             sig := IconSig(d, sl)
             it := this.MatchItem(sig)
+            if this.IsIgnored(sig, it)
+                continue                                   ; deleted on the Missions page: not tracked
             if !it
                 it := this.NewItem(sig)
             if !FileExist(this.IconPath(it.id)) {          ; the picture only, without the count
@@ -1878,13 +1882,19 @@ class Nexus {
 
     ; ----- Reward item library ("Nexus Rewards\items.ini") -----
     LoadItems() {
-        this.items := Map()
+        this.items := Map(), this.ignored := Map()
         try DirCreate(this.rwDir "\icons")
         f := this.rwDir "\items.ini"
         secs := ""
         if FileExist(f)
             try secs := IniRead(f)
         for sec in StrSplit(secs, "`n") {
+            if RegExMatch(sec, "^ignore (\d+)$", &m) {      ; deleted on the Missions page (DeleteItem)
+                id := Integer(m[1])
+                this.ignored[id] := {id: id, name: IniRead(f, sec, "name", "New item")
+                    , type: IniRead(f, sec, "type", "other"), sig: SigFromStr(IniRead(f, sec, "sig", ""))}
+                continue
+            }
             if !RegExMatch(sec, "^item (\d+)$", &m)
                 continue
             id := Integer(m[1])
@@ -1903,7 +1913,13 @@ class Nexus {
                     found := it, bd := dd
             }
             if !found {
-                id := this.items.Has(seed.id) ? this.NextItemId() : seed.id
+                gone := false                     ; a starting item you deleted stays deleted
+                for igId, ig in this.ignored
+                    if (SigDist(seed.sig, ig.sig) <= 18)
+                        gone := true
+                if gone
+                    continue
+                id := (this.items.Has(seed.id) || this.ignored.Has(seed.id)) ? this.NextItemId() : seed.id
                 this.items[id] := {id: id, name: seed.name, type: seed.type, sig: seed.sig}
                 this.SaveItem(this.items[id])
             } else if ((found.type = "other" && (RegExMatch(found.name, "^New item \d+$") || found.name = seed.name))
@@ -1917,6 +1933,8 @@ class Nexus {
     NextItemId() {
         id := 1
         for k in this.items
+            id := Max(id, k + 1)
+        for k in this.ignored                     ; a deleted item's id isn't given out again
             id := Max(id, k + 1)
         return id
     }
@@ -1940,6 +1958,61 @@ class Nexus {
         return (bd <= 18) ? best : 0
     }
 
+    ; A deleted item's icon: closer to it than to any tracked item
+    IsIgnored(sig, it) {
+        best := it ? SigDist(sig, it.sig) : 999
+        for id, ig in this.ignored
+            if ((dd := SigDist(sig, ig.sig)) <= 18 && dd < best)
+                return true
+        return false
+    }
+
+    ; Deletes a reward item (Missions page): its icon picture goes, and Nexus
+    ; stops tracking it. Its name, type and fingerprint move to "ignore <id>"
+    ; in items.ini, so its icon is skipped on reward screens from then on (not
+    ; counted, logged, alerted or shown), and it leaves this session's totals.
+    ; RestoreItems undoes it. 1 = deleted.
+    DeleteItem(id) {
+        id := Integer(id)
+        if !this.items.Has(id)
+            return 0
+        it := this.items[id], f := this.rwDir "\items.ini"
+        try {
+            IniWrite(it.name, f, "ignore " id, "name")
+            IniWrite(it.type, f, "ignore " id, "type")
+            IniWrite(SigToStr(it.sig), f, "ignore " id, "sig")
+            IniDelete(f, "item " id)
+        } catch
+            return 0
+        this.items.Delete(id)
+        this.ignored[id] := it
+        try FileDelete(this.IconPath(id))
+        if this.b64.Has(id)
+            this.b64.Delete(id)
+        gone := []
+        for key, e in this.session
+            if (e.id = id)
+                gone.Push(key)
+        for key in gone
+            this.session.Delete(key)
+        return 1
+    }
+
+    ; Tracks every deleted item again, with its name and type (its icon
+    ; picture is saved again the next time it shows up). Returns how many.
+    RestoreItems() {
+        f := this.rwDir "\items.ini", cnt := 0
+        for id, it in this.ignored {
+            it.id := this.items.Has(id) ? this.NextItemId() : id
+            this.items[it.id] := it
+            this.SaveItem(it)
+            try IniDelete(f, "ignore " id)
+            cnt++
+        }
+        this.ignored := Map()
+        return cnt
+    }
+
     NewItem(sig) {
         id := this.NextItemId()
         it := {id: id, name: "New item " id, type: "other", sig: sig}
@@ -1955,7 +2028,7 @@ class Nexus {
         name := SubStr(Trim(RegExReplace(name, "[\t\r\n|]")), 1, 24)
         if (name != "")
             this.items[id].name := name
-        if RegExMatch(type, "^(gold|gems|exp|bpxp|perk|chest|artifact|serum|other)$")
+        if RegExMatch(type, "^(gold|silver|gems|exp|bpxp|perk|chest|artifact|serum|other)$")
             this.items[id].type := type
         this.SaveItem(this.items[id])
         return 1
@@ -2003,7 +2076,7 @@ class Nexus {
         for g, e in groups {
             it := this.items.Has(e.id) ? this.items[e.id] : {type: "other"}
             v := this.ItemView(e.id, e.rarity, e.count, e.name)
-            rank := (it.type = "gold") ? 0 : (it.type = "gems") ? 1 : (it.type = "exp") ? 2 : (it.type = "bpxp") ? 3 : (it.type = "chest") ? 4 : 10 - RarityRank(e.rarity)
+            rank := (it.type = "gold") ? 0 : (it.type = "silver") ? 1 : (it.type = "gems") ? 2 : (it.type = "exp") ? 3 : (it.type = "bpxp") ? 4 : (it.type = "chest") ? 5 : 20 - RarityRank(e.rarity)
             lines .= Format("{:02}", rank) v.label "`t" v.label "`t" v.color "`t" v.amount "`t" this.IconData(e.id)
                 . "`t" e.count "`t" (v.cur ? 1 : 0) "`n"
         }
@@ -2025,7 +2098,7 @@ class Nexus {
             where := Trim((rd.HasOwnProp("map") ? rd.map : "") "  ·  " (rd.HasOwnProp("diff") ? rd.diff : ""), " ·")
             title := rd.title (where != "" ? "  ·  " where : "")
             if !t.Has(title)
-                t[title] := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, timed: 0, ms: 0, best: 0, tgold: 0}, order.Push(title)
+                t[title] := {rounds: 0, gold: 0, silver: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, timed: 0, ms: 0, best: 0, tgold: 0}, order.Push(title)
             e := t[title]
             e.rounds += 1
             d := rd.HasOwnProp("dur") ? rd.dur : 0
@@ -2034,7 +2107,9 @@ class Nexus {
                 e.best := e.best ? Min(e.best, d) : d
             }
             for r in rd.rewards {
-                type := this.items.Has(r.id) ? this.items[r.id].type : "other"
+                if !this.items.Has(r.id)
+                    continue                  ; deleted: not tracked
+                type := this.items[r.id].type
                 if IsCurrency(type)
                     e.%type% += r.count
                 else if (r.rarity = "legendary" || r.rarity = "mythic")
@@ -2072,7 +2147,9 @@ class Nexus {
         s := FileExist(f) ? "" : CsvRow(HistoryColumns())
         for rd in pend {
             for r in rd.rewards {
-                it := this.items.Has(r.id) ? this.items[r.id] : {name: "Item", type: "other"}
+                if !this.items.Has(r.id)
+                    continue                  ; deleted: not tracked
+                it := this.items[r.id]
                 cur := IsCurrency(it.type)
                 name := (!cur && r.HasOwnProp("name") && r.name != "") ? r.name : it.name
                 s .= CsvRow([rd.time, rd.title, name, it.type, (cur || it.type = "chest") ? "" : r.rarity, r.count
@@ -2311,11 +2388,13 @@ class Nexus {
         return this.bpTier "`t" this.bpXp "`t" this.bpMax "`t" got "`t" this.roundLog.Length
     }
 
-    ; Learned items for the Missions page: id <tab> name <tab> type <tab> icon
+    ; Items for the Missions page: id <tab> name <tab> type <tab> icon <tab> deleted (1 = not tracked)
     ItemList() {
         out := ""
         for id, it in this.items
-            out .= id "`t" it.name "`t" it.type "`t" this.IconData(id) "`n"
+            out .= id "`t" it.name "`t" it.type "`t" this.IconData(id) "`t0`n"
+        for id, it in this.ignored
+            out .= id "`t" it.name "`t" it.type "`t`t1`n"
         return RTrim(out, "`n")
     }
 
@@ -2338,7 +2417,7 @@ class Nexus {
     SessionSummary() {
         if !this.roundLog.Length
             return 0
-        s := {rounds: 0, gold: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, best: "", where: ""}
+        s := {rounds: 0, gold: 0, silver: 0, exp: 0, gems: 0, bpxp: 0, rare: 0, best: "", where: ""}
         bestRank := 0, places := Map()
         for rd in this.roundLog {
             s.rounds += 1
@@ -2346,7 +2425,9 @@ class Nexus {
             if (w != "")
                 places[w] := (places.Has(w) ? places[w] : 0) + 1
             for r in rd.rewards {
-                type := this.items.Has(r.id) ? this.items[r.id].type : "other"
+                if !this.items.Has(r.id)
+                    continue                  ; deleted: not tracked
+                type := this.items[r.id].type
                 if IsCurrency(type) {
                     s.%type% += r.count
                     continue
@@ -2572,6 +2653,8 @@ class Nexus {
     ShowMissionOverlay(title, rewards, preview := false, refresh := false) {
         merged := Map(), order := []                       ; the same item twice -> one row
         for r in rewards {
+            if !this.items.Has(r.id)
+                continue                                   ; deleted: not tracked
             name := r.HasOwnProp("name") ? r.name : ""
             k := r.id "|" r.rarity "|" name
             if merged.Has(k)
@@ -3243,6 +3326,8 @@ class NexusBridge {
     OpenHistory() => this.app.OpenHistory()
     ItemList() => this.app.ItemList()
     SetItem(id, name, type) => this.app.SetItem(String(id), String(name), String(type))
+    DeleteItem(id) => this.app.DeleteItem(String(id))
+    RestoreItems() => this.app.RestoreItems()
     ResetSession() => this.app.ResetSession()
     PreviewMission() => SetTimer(ObjBindMethod(this.app, "PreviewMission"), -1)
     Version() => NexusVersion
@@ -4447,13 +4532,15 @@ NameMatch(ocr, list, prefer := "") {
 ; Chest names as spelled in the game data (Rewards / Rates modules of the
 ; decompiled lobby, Dec 2026); "Gems" as its tooltip reads.
 ; Memory Scroll: Items.luau (Rare, Type "Drop", "[REROLLS MEMORIES]" in Descriptions.luau);
+; Silver: Items.luau "Silver" (the regiment currency, Regiment.luau);
 ; its icon confirmed with a screenshot of the item (Dec 2026).
 GameItems() {
     static list := [
         ["Raider's Chest", "chest"],
         ["Emperor's Trove", "chest"],
         ["Memory Scroll", "other"],
-        ["Gems", "gems"]
+        ["Gems", "gems"],
+        ["Silver", "silver"]
     ]
     return list
 }
@@ -4641,6 +4728,9 @@ RewardSeeds() {
         ; confirmed by a screenshot of the item. Up to 1.5 it was wrongly named Raider's
         ; Chest ("was"); the raid chests are learned from their tooltips instead.
         {id: 9, name: "Memory Scroll", type: "other", was: "Raider's Chest", sig:SigFromStr("24,24,24,23,23,23,23,23,23,24,23,23,32,32,30,31,30,27,21,21,21,22,22,22,23,23,22,99,87,65,39,32,24,21,21,24,22,22,25,76,54,42,41,33,27,21,21,24,25,28,36,96,87,71,42,36,35,23,25,34,22,25,34")},
+        ; grey coin learned on a reward screen (Dec 2026) and named Silver by the player: the
+        ; game's Silver currency (Items.luau "Silver", image 81707919492333, a silver coin)
+        {id: 10, name: "Silver", type: "silver", sig: SigFromStr("25,25,25,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,22,22,22,30,31,31,69,70,73,30,30,31,22,22,22,22,25,22,82,84,85,107,115,122,59,62,65,22,25,22,25,35,23,48,57,50,71,76,80,41,50,45,25,35,23")},
         ; perk icons (one per rarity); the perk's own name comes from its tooltip
         {id: 4, name: "Common Perk", type: "perk", sig: SigFromStr("24,24,24,23,23,23,23,23,23,22,22,22,23,23,23,23,23,23,21,21,21,21,21,21,55,55,55,21,21,21,21,21,21,22,22,22,63,63,63,120,120,121,80,81,81,22,22,22,33,33,33,93,93,94,82,82,83,87,87,88,36,36,36")},
         {id: 5, name: "Rare Perk", type: "perk", sig: SigFromStr("24,24,24,23,23,23,23,23,23,24,25,26,23,23,23,23,23,23,21,21,21,30,31,31,55,79,91,26,26,27,21,21,21,30,35,39,65,90,105,49,92,114,51,80,96,21,24,28,22,25,34,52,60,67,68,99,114,41,48,56,22,25,34")},
@@ -4649,13 +4739,14 @@ RewardSeeds() {
     ]
 }
 
-IsCurrency(type) => (type = "gold" || type = "gems" || type = "exp" || type = "bpxp")
+IsCurrency(type) => (type = "gold" || type = "silver" || type = "gems" || type = "exp" || type = "bpxp")
 
 RarityRank(r) => (r = "mythic") ? 6 : (r = "legendary") ? 5 : (r = "epic") ? 4 : (r = "rare") ? 3 : (r = "uncommon") ? 2 : 1
 
 RarityColor(r) => (r = "mythic") ? "FF4D6D" : (r = "legendary") ? "FFB020" : (r = "epic") ? "B061FF" : (r = "rare") ? "3B9BFF" : (r = "uncommon") ? "5EC54F" : "9CA3AF"
 
-TypeColor(type, rarity) => (type = "gold") ? "F5C542" : (type = "gems") ? "7DD3FC" : (type = "exp") ? "C4B5FD" : (type = "bpxp") ? "60A5FA" : RarityColor(rarity)
+; silver: the game's own silver (Achievements.luau, RGB 190, 188, 200)
+TypeColor(type, rarity) => (type = "gold") ? "F5C542" : (type = "silver") ? "BEBCC8" : (type = "gems") ? "7DD3FC" : (type = "exp") ? "C4B5FD" : (type = "bpxp") ? "60A5FA" : RarityColor(rarity)
 
 ; Two "RRGGBB" colors mixed: t = 0 gives a, 1 gives b
 ColorMix(a, b, t) {
@@ -4817,6 +4908,11 @@ input[type=range]::-ms-tooltip{display:none}
 .irow .txtin{width:200px;height:32px;margin-right:10px}
 .irow .rsel{width:120px}
 .itag{margin-left:12px;font-size:11.5px;font-weight:700}
+.irow .itag{flex:1}
+.idel{width:30px;padding:0;text-align:center}
+.idel .ico{margin-right:0;font-size:13px;vertical-align:-2px}
+.btn.ghost.idel.arm{background:#E5484D;color:#FFFFFF;border-color:#E5484D}
+.idone .desc{flex:1;margin-right:10px}
 .chead{display:flex;align-items:center;margin-bottom:6px}
 .chead .grow{flex:1;padding-right:14px}
 .ckeys{flex:1;display:flex;flex-wrap:wrap;align-items:center;padding-right:8px}
@@ -5017,12 +5113,12 @@ NexusBody() {
 </div>
 <div class='card'>
 <div class='title'>Rarity filter</div>
-<div class='desc'>Click a rarity to hide it from the overlay. Gold, gems, EXP and battle pass XP always show, and hidden items still count on Home.</div>
+<div class='desc'>Click a rarity to hide it from the overlay. Gold, silver, gems, EXP and battle pass XP always show, and hidden items still count on Home.</div>
 <div id='rarChips'></div>
 </div>
 <div class='card'>
 <div class='title'>Reward items</div>
-<div class='desc'>Nexus learns each item by its icon the first time it shows up. Name new items and pick a type so they get the right color.</div>
+<div class='desc'>Nexus learns each item by its icon the first time it shows up. Name new items and pick a type so they get the right color. The bin deletes an item: Nexus stops tracking it and skips its icon on reward screens until you click Track again.</div>
 <div id='itemList'></div>
 </div>
 </div>
@@ -5149,8 +5245,8 @@ var ahk=null,S={},T=null,FX='255,255,255',RAINC='185,205,255',binding=false,toas
 var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:'q',hookRightKey:'e',ghUpdate:1,wishAlert:1,hideCap:0,shotOn:1,dcRare:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:'',prestige:0};
 var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:1,hookRightKey:1,ghUpdate:1,wishAlert:1,shotOn:1,dcRare:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:1,prestige:1};
 var RAR=[['common','Common','#9CA3AF'],['uncommon','Uncommon','#5EC54F'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D']];
-var ITYPES=[['gold','Gold'],['gems','Gems'],['exp','EXP'],['bpxp','BP XP'],['perk','Perk'],['chest','Chest'],['artifact','Artifact'],['serum','Serum'],['other','Other']];
-var TCOL={gold:'#F5C542',gems:'#7DD3FC',exp:'#C4B5FD',bpxp:'#60A5FA'},lastItems=null;
+var ITYPES=[['gold','Gold'],['silver','Silver'],['gems','Gems'],['exp','EXP'],['bpxp','BP XP'],['perk','Perk'],['chest','Chest'],['artifact','Artifact'],['serum','Serum'],['other','Other']];
+var TCOL={gold:'#F5C542',silver:'#BEBCC8',gems:'#7DD3FC',exp:'#C4B5FD',bpxp:'#60A5FA'},lastItems=null;
 var TARGETS=[['q','Q · Left hook'],['e','E · Right hook'],['Space','Space · Boost'],['r','R · Reload'],['LButton','Left click · Slash'],['RButton','Right click · Hold'],['f','F · Block'],['LShift','Shift · Run'],['c','C · Slide'],['LAlt','Alt · Climb'],['b','B · Hook break'],['w','W · Swerve forward'],['a','A · Swerve left'],['s','S · Swerve back'],['d','D · Swerve right'],['1','1 · Skill 1'],['2','2 · Skill 2'],['3','3 · Skill 3'],['4','4 · Skill 4'],['5','5 · Skill 5'],['Tab','Tab · Menu']];
 var chatting=false,R=[],C=[],bindRow=-1;
 var HOOKS={left:['Left Hook','Q'],right:['Right Hook','E'],both:['Double Hook','Q + E']};
@@ -5334,22 +5430,36 @@ if(TCOL[type]){tag.textContent=String.fromCharCode(0x25CF)+' '+label+' color';ta
 else{tag.textContent='Colored by rarity';tag.style.color='';}
 }
 function renderItems(){
-var box=$('itemList'),s='',L,i,j,f,row,inp,sel,o,tag;
+var box=$('itemList'),s='',L,i,j,f,row,inp,sel,o,tag,b,gone=[];
 if(ahk){try{s=String(ahk.ItemList()||'');}catch(x){}}
 if(s===lastItems)return;
 lastItems=s;L=lines(s);
 while(box.firstChild)box.removeChild(box.firstChild);
-if(!L.length){box.appendChild(el('div','desc empty','No items yet.'));return;}
 for(i=0;i<L.length;i++){
-f=L[i];row=el('div','irow');
+f=L[i];if(f[4]==='1'){gone.push(f[1]);continue;}
+row=el('div','irow');
 row.appendChild(icon(f[3]));
 inp=el('input','txtin iname');inp.type='text';inp.maxLength=24;inp.value=f[1];inp.id='in'+f[0];inp.setAttribute('data-item',f[0]);row.appendChild(inp);
 sel=el('select','rsel itype');sel.id='it'+f[0];sel.setAttribute('data-item',f[0]);
 for(j=0;j<ITYPES.length;j++){o=el('option','',ITYPES[j][1]);o.value=ITYPES[j][0];sel.appendChild(o);}
 row.appendChild(sel);sel.value=f[2];
 tag=el('span','itag');tag.id='ig'+f[0];setTag(tag,f[2]);row.appendChild(tag);
+b=el('div','btn ghost sm idel');b.setAttribute('data-del',f[0]);b.title='Delete';b.appendChild(el('i','ico',String.fromCharCode(0xE74D)));row.appendChild(b);
 box.appendChild(row);
 }
+if(!box.firstChild)box.appendChild(el('div','desc empty','No items yet.'));
+if(gone.length){row=el('div','irow idone');row.appendChild(el('div','desc','Not tracked (deleted): '+gone.join(', ')));row.appendChild(el('div','btn ghost sm irestore','Track again'));box.appendChild(row);}
+}
+function delItem(n){
+var id=n.getAttribute('data-del'),inp=$('in'+id),name=inp?inp.value:'this item',ok=0;
+if((' '+n.className+' ').indexOf(' arm ')<0){setC(n,'arm',true);n.title='Click again to delete';toast('Click the bin again to delete '+name);setTimeout(function(){setC(n,'arm',false);n.title='Delete';},3000);return;}
+if(ahk){try{ok=ahk.DeleteItem(id);}catch(x){}}
+if(ok==1){lastItems=null;renderItems();renderEarned();toast('Deleted · '+name+' is no longer tracked');}
+else toast('Could not delete that item');
+}
+function restoreItems(){
+var k=0;if(ahk){try{k=parseInt(ahk.RestoreItems(),10)||0;}catch(x){}}
+lastItems=null;renderItems();renderEarned();toast(k?('Tracking again · '+k+(k>1?' items':' item')):'Nothing to restore');
 }
 function saveItem(id){
 var n=$('in'+id),s=$('it'+id),ok=0;if(!n||!s||!ahk)return;
@@ -5786,6 +5896,8 @@ if((n=up(t,'nav'))){showPage(n.getAttribute('data-page'));return;}
 if((n=up(t,'opt'))){showSub(n.getAttribute('data-sub'));return;}
 if((n=up(t,'sopt'))){k=n.parentNode.getAttribute('data-key');v=n.getAttribute('data-val');if(k&&v!==S[k]){save(k,v);syncSegs();toast((k==='missionPos'?'Mission overlay · ':'Overlay · ')+n.textContent);}return;}
 if((n=up(t,'popt'))){setPF(n.getAttribute('data-f'));return;}
+if((n=up(t,'idel'))){delItem(n);return;}
+if(up(t,'irestore')){restoreItems();return;}
 if((n=up(t,'pchip'))){k=n.getAttribute('data-perk');PSEL=(PSEL===k)?'':k;renderPerks();return;}
 if((n=up(t,'wishbtn'))){toggleWish(n);return;}
 if(up(t,'pclose')){PSEL='';renderPerks();return;}
