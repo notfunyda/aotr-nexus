@@ -26,8 +26,11 @@ DetectHiddenWindows true
 ;                      come from the game's tooltips: Nexus briefly moves the
 ;                      mouse over each perk and back ("Auto-read perk names",
 ;                      can be turned off), or you rest the mouse on a perk.
-;                      Names OCR cuts short or misreads are matched to the
-;                      game's perk list ("MIGH" -> "Mighty"; see GamePerks).
+;                      Only names on the game's perk list count, matched
+;                      within the slot's rarity: OCR slips ("AMANCLE" ->
+;                      Mangle) and cut-off names ("MIGH" -> Mighty) are
+;                      fixed, other text on the screen is never taken for a
+;                      perk (see TooltipPerk, PerkMatch, GamePerks).
 ;                      Raid chests (Raider's Chest, Emperor's Trove), Memory
 ;                      Scrolls and Gems are learned from their tooltip once
 ;                      (see GameItems); after that the icon alone is enough.
@@ -87,7 +90,7 @@ DetectHiddenWindows true
 
 ; Raise this when the file changes: a running Nexus with "Update alerts" on
 ; sees the new number, checks the file and asks to reload itself.
-NexusVersion := "1.61"
+NexusVersion := "1.625"
 
 ; GitHub repository (owner/name) whose releases Nexus checks for updates
 NexusRepo := "notfunyda/aotr-nexus"
@@ -1571,12 +1574,16 @@ class Nexus {
         return [Round(x1), Round(y1), Round(x2 - x1), Round(y2 - y1)]
     }
 
-    ; OCR of a screen rectangle, in screen pixels, without Nexus's own windows
-    ReadArea(rc) {
+    ; OCR of a screen rectangle, in screen pixels, without Nexus's own windows.
+    ; noEdge: without words that touch the rectangle's edge (cut in half there,
+    ; like "LEAVE" read as "EAVE")
+    ReadArea(rc, noEdge := false) {
         if (rc[3] < 60 || rc[4] < 40)
             return []
         own := this.OwnRects(), out := []
         for wd in WinOCR.Read(this.GrabRect(rc[1], rc[2], rc[3], rc[4])) {
+            if (noEdge && (wd.x <= 2 || wd.y <= 2 || wd.x + wd.w >= rc[3] - 2 || wd.y + wd.h >= rc[4] - 2))
+                continue
             x := wd.x + rc[1], y := wd.y + rc[2], cx := x + wd.w / 2, cy := y + wd.h / 2
             mine := false
             for o in own
@@ -1723,17 +1730,22 @@ class Nexus {
         return m[1]
     }
 
-    ; A name read from a tooltip, in the game's own spelling. Perks only:
-    ; other items keep the text as OCR read it.
+    ; A name read from a tooltip, in the game's own spelling. Perks only: a
+    ; perk's name is a game perk's or "" (not readable); other items keep the
+    ; text as OCR read it.
     CanonName(id, rarity, name) {
         if (name = "" || !this.items.Has(id) || this.items[id].type != "perk")
             return name
-        return PerkName(name, rarity)
+        return (m := PerkMatch(name, IconRarity(this.items[id].name, rarity))) ? m.name : ""
     }
 
-    ; Reads the area around the mouse and picks out the tooltip's title
+    ; Reads the area around the mouse and picks out the tooltip's title.
+    ; A perk slot only takes a game perk's name ("" otherwise: read again).
+    ; An icon Nexus hasn't learned yet whose tooltip clearly names a perk is
+    ; that rarity's perk icon from then on (a perk icon drawn a little
+    ; differently, or the first Mythic / Divine perk).
     ReadTooltip(rd, r, mx, my) {
-        words := this.ReadArea(this.TipRect(r, mx, my))
+        words := this.ReadArea(this.TipRect(r, mx, my), true)
         if !words.Length
             return ""
         base := []
@@ -1741,6 +1753,15 @@ class Nexus {
             base.Push(wd)
         for wd in rd.plain
             base.Push(wd)
+        it := this.items.Has(r.id) ? this.items[r.id] : 0
+        if (it && it.type = "perk")
+            return (m := TooltipPerk(words, base, IconRarity(it.name, r.rarity))) ? m.name : ""
+        if (it && it.type = "other" && RegExMatch(it.name, "^New item \d+$")
+            && (m := TooltipPerk(words, base, r.rarity, true))) {
+            it.type := "perk", it.name := StrTitle(m.rarity) " Perk"
+            this.SaveItem(it)
+            return m.name
+        }
         return TooltipName(words, base)
     }
 
@@ -1749,6 +1770,8 @@ class Nexus {
         rd := this.rwRound
         r := rd.rewards[i]
         name := this.CanonName(r.id, r.rarity, name)    ; "MIGH" -> "Mighty"
+        if (name = "")
+            return
         if ((known := this.LearnItem(r.id, name)) != "")   ; "RAIDERS CHEST" -> Raider's Chest
             name := known
         r.name := name
@@ -2115,6 +2138,8 @@ class Nexus {
                 row.Push("")                  ; rows from before 1.6: no map / difficulty
             for i in [1, 2, 3, 4, 5, 7, 8]
                 row[i] := RegExReplace(row[i], "[\t\r\n]", " ")
+            if (row[4] = "perk")              ; a name misread before 1.625 ("EAVE") shows as "Rare Perk"
+                row[3] := (m := PerkMatch(row[3], row[5])) ? m.name : Trim(StrTitle(row[5]) " Perk")
             out .= row[1] "`t" row[2] "`t" row[3] "`t" row[4] "`t" row[5] "`t" Integer(row[6]) "`t" row[7] "`t" row[8] "`n"
         }
         return RTrim(out, "`n")
@@ -2132,6 +2157,8 @@ class Nexus {
                 if (RegExMatch(v, "^(\d+)\|(.*)$", &m) && m[1] > 0)
                     this.perks[p[1]] := {count: Integer(m[1]), first: m[2]}
             }
+            if (IniRead(f, "meta", "fixed", "") = "")
+                this.PerkRepair(f)
             return
         }
         h := this.rwDir "\history.csv"
@@ -2153,8 +2180,37 @@ class Nexus {
         try {
             DirCreate(this.rwDir)
             IniWrite(NexusVersion, f, "meta", "made")       ; the import runs once
+            IniWrite(NexusVersion, f, "meta", "fixed")      ; and already reads names like PerkRepair
             for name, e in this.perks
                 IniWrite(e.count "|" e.first, f, "perks", name)
+        }
+    }
+
+    ; Once (from 1.625): history.csv rows whose perk name the matcher before
+    ; 1.625 couldn't read ("AMANCLE", "A FORCEFU") were never counted. The
+    ; ones PerkMatch reads now are added to the collection.
+    PerkRepair(f) {
+        h := this.rwDir "\history.csv"
+        rows := FileExist(h) ? CsvRead(h) : []
+        if (FileExist(h) && !rows.Length)
+            return                                      ; in use or empty: next start
+        add := Map()
+        for row in rows {
+            if (row.Length < 6 || row[4] != "perk" || !IsInteger(row[6]) || GamePerkName(row[3]) != ""
+                || NameMatch(row[3], GamePerks(), row[5]) || !(m := PerkMatch(row[3], row[5])))
+                continue
+            if !this.perks.Has(m.name)
+                this.perks[m.name] := {count: 0, first: row[1]}
+            e := this.perks[m.name]
+            e.count += Integer(row[6])
+            if (StrCompare(row[1], e.first) < 0)
+                e.first := row[1]
+            add[m.name] := 1
+        }
+        try {
+            for name in add
+                IniWrite(this.perks[name].count "|" this.perks[name].first, f, "perks", name)
+            IniWrite(NexusVersion, f, "meta", "fixed")
         }
     }
 
@@ -4134,20 +4190,12 @@ NormWord(t) => StrUpper(RegExReplace(t, "[^A-Za-z0-9]"))
 
 ; The item name in a tooltip: a line that wasn't on the reward screen before
 ; (base = the screen's own words), in the biggest letters, that isn't a
-; rarity, a number or a sentence. "" if there is none.
+; rarity, a number or a sentence. "" if there is none. (Perks: TooltipPerk.)
 TooltipName(words, base) {
-    seen := Map()
-    for wd in base
-        seen[NormWord(wd.text)] := 1
+    seen := SeenWords(base)
     best := "", bh := 0, by := 0
     for ln in OcrLines(words) {
-        fresh := false
-        for w in ln.words {
-            n := NormWord(w)
-            if (StrLen(n) >= 2 && !seen.Has(n))
-                fresh := true
-        }
-        if !fresh
+        if !FreshLine(ln, seen)
             continue
         t := Trim(RegExReplace(ln.text, "\s+", " "), " .,:;-·•|")
         t := Trim(RegExReplace(t, "i)\s*[\(\[]\s*(common|uncommon|rare|epic|legendary|mythic)(\s+perk)?\s*[\)\]]$"))
@@ -4166,7 +4214,194 @@ TooltipName(words, base) {
 ; The game's name for a perk name read by OCR, which is often cut short or
 ; has a wrong letter ("MIGH" -> "Mighty", "ENDURINC" -> "Enduring").
 ; Returns the OCR text unchanged when nothing matches clearly.
-PerkName(ocr, rarity := "") => (m := NameMatch(ocr, GamePerks(), rarity)) ? m[1] : ocr
+PerkName(ocr, rarity := "") => (m := PerkMatch(ocr, rarity)) ? m.name : ocr
+
+; The game perk a tooltip names ({name, rarity, cost}), or 0. Every line of
+; new text (not on the reward screen before) with at most 5 words is tried,
+; and every run of 1 to 4 words in it ("A FORCEFU": an icon read as "A";
+; a name OCR split in two). Of the lines that name a perk, the one in the
+; biggest letters is the title. Screen text like "EAVE" (LEAVE cut off) or
+; "TIME TAKEN" names no perk, so it is never taken for one.
+TooltipPerk(words, base, rarity, strict := false) {
+    seen := SeenWords(base)
+    best := 0, bh := 0, by := 0
+    for tl in OcrLines(words) {
+        if (tl.words.Length > 5 || !FreshLine(tl, seen))
+            continue
+        lm := 0, k := tl.words.Length
+        Loop k {
+            s := A_Index, t := ""
+            Loop Min(4, k - s + 1) {
+                t .= tl.words[s + A_Index - 1]
+                if ((m := PerkMatch(t, rarity, strict)) && (!lm || m.cost < lm.cost))
+                    lm := m
+            }
+        }
+        if (lm && (!best || tl.h > bh * 1.1 || (tl.h >= bh * 0.9 && (lm.cost < best.cost || (lm.cost = best.cost && tl.y < by)))))
+            best := lm, bh := tl.h, by := tl.y
+    }
+    return best
+}
+
+; The game perk an OCR'd name is ({name, rarity, cost}), or 0 if it isn't
+; clearly one. Letters only; OcrCost says how far apart two names are.
+; rarity: the slot's ("rare"), or its icon's and bar's ("rare|epic").
+; Perks of that rarity may be about one mistake per 8 letters off, or cut
+; off at the end with one look-alike letter (one more slip from 10 letters).
+; A perk of another rarity has to be all there with at most one look-alike
+; letter. strict (an icon Nexus doesn't know yet): at most about that for
+; any perk. Two perks less than half a mistake apart = unsure (0).
+PerkMatch(ocr, rarity := "", strict := false) {
+    static list := 0, exact := 0, cache := Map()
+    if !list {
+        list := [], exact := Map()
+        for p in GamePerks() {
+            nw := NormWord(p[1])
+            list.Push({name: p[1], rarity: p[2], ch: StrSplit(nw), cnt: ShapeCount(nw)})
+            exact[nw] := p
+        }
+    }
+    o := NormWord(ocr)
+    if exact.Has(o)
+        return {name: exact[o][1], rarity: exact[o][2], cost: 0}
+    if (StrLen(o) < 4)
+        return 0
+    rarity := StrLower(rarity)
+    key := o "|" rarity "|" (strict ? 1 : 0)
+    if cache.Has(key)
+        return cache[key]
+    if (cache.Count > 3000)
+        cache := Map()
+    grp := "|" rarity "|"
+    if InStr(grp, "|mythic|")
+        grp .= "divine|"                        ; a Divine bar's color isn't known yet
+    oc := StrSplit(o), lo := oc.Length, ocnt := ShapeCount(o)
+    best := 0, bc := 99, second := 99
+    for e in list {
+        nl := e.ch.Length
+        loose := !strict && (rarity = "" || InStr(grp, "|" e.rarity "|"))
+        need := loose ? Max(4, Ceil(nl * 0.6)) : nl
+        if (lo > nl + 4 || lo < need - 2)
+            continue
+        ; every letter of the name without a look-alike in the OCR text costs 1 at least
+        same := 0
+        for c, v in ocnt
+            if e.cnt.Has(c)
+                same += Min(v, e.cnt[c])
+        if (need - same > (loose ? 0.5 + 0.12 * nl : strict ? 0.6 : 0.5))
+            continue
+        r := OcrCost(oc, e.ch, loose)
+        if (r.cost > (!loose ? (strict ? 0.6 : 0.5) : (r.len < nl) ? 0.6 + 0.06 * r.len : 0.5 + 0.12 * r.len))
+            continue
+        if (r.cost < bc)
+            second := bc, bc := r.cost, best := e
+        else if (r.cost < second)
+            second := r.cost
+    }
+    res := (best && second - bc >= 0.5) ? {name: best.name, rarity: best.rarity, cost: bc} : 0
+    cache[key] := res
+    return res
+}
+
+; Letters counted by look-alike group (OcrLike): "0" and "O" count as one
+ShapeCount(t) {
+    static grp := Map("0", "O", "Q", "O", "D", "O", "C", "O", "G", "O", "6", "O", "1", "I", "L", "I", "J", "I"
+        , "5", "S", "2", "Z", "8", "B", "V", "U", "Y", "U", "P", "R", "F", "E")
+    out := Map()
+    for c in StrSplit(t) {
+        c := grp.Has(c) ? grp[c] : c
+        out[c] := (out.Has(c) ? out[c] : 0) + 1
+    }
+    return out
+}
+
+; How far OCR letters o are from a name's letters n (arrays of characters).
+; A wrong letter costs 1, a look-alike OCR mixes up (OcrLike) 0.5, a missing
+; or extra letter 1. Up to 2 stray characters before or after the name cost
+; 0.5 each (an icon or a border read as "A" or "I"). cut: the name may end
+; early if at least 60% of it (4+ letters) is there, for 0.1 more.
+; Returns {cost, len}: len = how many of the name's letters were matched.
+OcrCost(o, n, cut := false) {
+    lo := o.Length, nl := n.Length
+    prev := [0]                                 ; prev[j + 1]: o[1..i] against n[1..j]
+    Loop nl
+        prev.Push(A_Index)
+    rows := Map()
+    Loop lo {
+        i := A_Index, c := o[i]
+        cur := [(i <= 2) ? i * 0.5 : i - 1]     ; stray characters before the name
+        Loop nl {
+            j := A_Index
+            cur.Push(Min(prev[j + 1] + 1, cur[j] + 1, prev[j] + ((c == n[j]) ? 0 : OcrLike(c, n[j]) ? 0.5 : 1)))
+        }
+        if (i >= lo - 2)
+            rows[i] := cur
+        prev := cur
+    }
+    best := 99, blen := 0
+    Loop 3 {
+        k := A_Index - 1                        ; stray characters after the name
+        if !rows.Has(lo - k)
+            continue
+        row := rows[lo - k]
+        if ((v := row[nl + 1] + k * 0.5) < best)
+            best := v, blen := nl
+        if cut {
+            j := Max(4, Ceil(nl * 0.6))
+            while (j < nl) {
+                if ((v := row[j + 1] + k * 0.5 + 0.1) < best)
+                    best := v, blen := j
+                j++
+            }
+        }
+    }
+    return {cost: best, len: blen}
+}
+
+; Letters Windows OCR mixes up in the game's tooltip font
+OcrLike(a, b) {
+    static pairs := "|O0|OQ|OD|0D|QD|OC|OG|CG|G6|I1|IL|L1|IJ|S5|Z2|B8|UV|VY|RP|EF|"
+    return InStr(pairs, "|" a b "|") || InStr(pairs, "|" b a "|")
+}
+
+; The rarity a perk slot is: its icon's ("Rare Perk" -> rare) and its bar's
+; when they differ ("rare|epic"), or the bar's for an icon without one
+IconRarity(name, bar) {
+    if !RegExMatch(name, "i)^(common|rare|epic|legendary|mythic|divine) perk$", &m)
+        return bar
+    ic := StrLower(m[1])
+    return (bar = "" || bar = ic) ? ic : ic "|" StrLower(bar)
+}
+
+; The reward screen's own words, as NormWord gives them
+SeenWords(base) {
+    seen := Map()
+    for wd in base
+        if ((nw := NormWord(wd.text)) != "")
+            seen[nw] := 1
+    return seen
+}
+
+; A line with a word that wasn't on the reward screen before. A piece of a
+; screen word ("EAVE" of LEAVE, cut at the edge of the read area) isn't new.
+FreshLine(ln, seen) {
+    for w in ln.words {
+        nw := NormWord(w)
+        if (StrLen(nw) < 2 || seen.Has(nw))
+            continue
+        piece := false
+        if (StrLen(nw) >= 3) {
+            for sw in seen
+                if (StrLen(sw) > StrLen(nw) && InStr(sw, nw, true)) {
+                    piece := true
+                    break
+                }
+        }
+        if !piece
+            return true
+    }
+    return false
+}
 
 ; The game's spelling of a perk name ("mighty" -> "Mighty"), or "" if it isn't one
 GamePerkName(n) {
@@ -4177,7 +4412,8 @@ GamePerkName(n) {
     return ""
 }
 
-; Finds which [name, group] entry of list an OCR'd name is, or 0.
+; Finds which [name, group] entry of list an OCR'd name is, or 0 (item names
+; like the raid chests; perks use PerkMatch).
 ; Compares letters only, against the whole name and against its start (for
 ; cut-off text); allows one wrong letter per 6. Entries whose group is
 ; prefer win; two equally good different names = unsure (0).
