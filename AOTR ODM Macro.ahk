@@ -38,6 +38,8 @@ DetectHiddenWindows true
 ;                      reward (60 a mission) counts as Battle Pass XP, apart
 ;                      from EXP.
 ;                      Learned items and icons are in the "Nexus Rewards" folder.
+;                      An icon drawn a little differently (a letter over its
+;                      corner) can be set "Same as" another item (SetSame).
 ;                      Home shows rates per hour and a breakdown by the reward
 ;                      screen's title. Each round is added to
 ;                      "Nexus Rewards\history.csv". Legendary / mythic drops
@@ -53,6 +55,7 @@ DetectHiddenWindows true
 ;  History           : history.csv by day, result, map or item, with daily
 ;                      totals, a chart and a list of your sessions
 ;                      ("Nexus Rewards\sessions.csv", saved at Reset and exit).
+;                      A perk row whose name wasn't read can be named there.
 ;  Map / difficulty  : pick where you play on Home (or with the map and
 ;                      difficulty keys, which only change Nexus's own
 ;                      setting); each round is saved with it.
@@ -60,9 +63,13 @@ DetectHiddenWindows true
 ;                      progress on the overlay and a sound when reached.
 ;  Planner           : battle pass season, weekly quests and tier rewards,
 ;                      skill gold costs and drop chances, all from the game's
-;                      own data (NexusData, made from the decompile).
-;  Alerts            : Discord webhook messages for rare / wishlist drops,
-;                      goals and sessions; screenshots of rare drops in
+;                      own data (NexusData, made from the decompile). Drops
+;                      also puts your history.csv drops for a map and
+;                      difficulty next to the game's odds.
+;  Discord           : webhook messages for the drops you pick (by rarity, a
+;                      perk's own rarity once its name is read, or by name),
+;                      wishlist drops, goals and sessions (Discord page).
+;  Alerts            : screenshots of rare drops in
 ;                      "Nexus Rewards\Drops"; your own sounds in "Nexus Sounds"
 ;                      (a file named after a cue, e.g. rare.wav or wish.mp3).
 ;                      Hide from screen capture keeps Nexus out of recordings.
@@ -90,7 +97,7 @@ DetectHiddenWindows true
 
 ; Raise this when the file changes: a running Nexus with "Update alerts" on
 ; sees the new number, checks the file and asks to reload itself.
-NexusVersion := "1.626"
+NexusVersion := "1.630"
 
 ; GitHub repository (owner/name) whose releases Nexus checks for updates
 NexusRepo := "notfunyda/aotr-nexus"
@@ -186,6 +193,7 @@ class Nexus {
         this.rarShow := this.Load("rarShow", "common,uncommon,rare,epic,legendary,mythic")
         this.autoHover := NumOr(this.Load("autoHover", 1), 1)
         this.rareAlert := NumOr(this.Load("rareAlert", 1), 1)
+        this.rareRars := RarList(this.Load("rareRars", "legendary,mythic,divine"))   ; rarities it plays for
         this.csvLog := NumOr(this.Load("csvLog", 1), 1)
         this.roundLog := []                ; this session's rounds: {time, title, rewards, logged}
         this.rwDir := A_ScriptDir "\Nexus Rewards"
@@ -229,8 +237,14 @@ class Nexus {
 
         ; Alerts: your Discord webhook, screenshots of rare / wishlist drops
         this.dcUrl := WebhookOk(this.Load("dcUrl", "")) ? this.Load("dcUrl", "") : ""
-        for k in ["dcRare", "dcWish", "dcGoal", "dcSession", "dcShot", "shotOn"]
+        for k in ["dcWish", "dcGoal", "dcSession", "dcShot", "shotOn"]
             this.%k% := NumOr(this.Load(k, 1), 1)
+        ; drops to post: these rarities (dcRars) or a word of dcNames in the name.
+        ; From before 1.630: the Rare drops switch (dcRare) sets the first list.
+        this.dcRars := RarList(this.Load("dcRars", NumOr(this.Load("dcRare", 1), 1) ? "legendary,mythic,divine" : ""))
+        this.dcNames := WatchNames(this.Load("dcNames", ""))
+        if (IniRead(this.ini, "Nexus", "dcRars", "-unset-") == "-unset-")
+            try IniWrite(this.dcRars, this.ini, "Nexus", "dcRars")
         this.dcQueue := [], this.dcBusy := false, this.dcLast := ""
         ; Windows 10 2004+: Nexus's windows are left out of screen captures and streams
         this.hideCap := NumOr(this.Load("hideCap", 0), 0)
@@ -355,6 +369,10 @@ class Nexus {
             return (this.SetWhere((key = "curMap") ? "map" : "diff", value) = value) ? 1 : 0
         if (key = "dcUrl" || key = "goals" || key = "mapKey" || key = "diffKey")
             return 0                         ; set through SetWebhook / the goal list / a key bind
+        if (key = "dcRars" || key = "rareRars")
+            value := RarList(value)
+        else if (key = "dcNames")
+            value := WatchNames(value)
         IniWrite(value, this.ini, "Nexus", key)
         if (key = "hookSide" || key = "hookMode") {
             this.HookRelease()
@@ -387,8 +405,10 @@ class Nexus {
                 this.Cue("wish", true)
         } else if (key = "ghUpdate") {
             this.ghUpdate := NumOr(value, 1)
-        } else if (key = "dcRare" || key = "dcWish" || key = "dcGoal" || key = "dcSession" || key = "dcShot" || key = "shotOn") {
+        } else if (key = "dcWish" || key = "dcGoal" || key = "dcSession" || key = "dcShot" || key = "shotOn") {
             this.%key% := NumOr(value, 1)
+        } else if (key = "dcRars" || key = "rareRars" || key = "dcNames") {
+            this.%key% := value
         } else if (key = "hideCap") {
             this.hideCap := NumOr(value, 0)
             this.ApplyCapture()
@@ -1447,13 +1467,15 @@ class Nexus {
         }
     }
 
-    ; The reward screen closed: names are read by now, so a rare or wishlisted
-    ; drop gets its screenshot saved and its Discord alert sent. Once per round.
+    ; The reward screen closed: names are read by now. A legendary, mythic,
+    ; divine or wishlisted drop gets its screenshot saved; wishlist drops and
+    ; the drops picked on the Discord page (a rarity, or a name) are posted.
+    ; A named perk counts as its own rarity (DropRarity). Once per round.
     FinishRound(rd) {
         if (!IsObject(rd) || rd.HasOwnProp("finished"))
             return
         rd.finished := true
-        rare := [], wish := []
+        rare := [], wish := [], post := []
         for r in rd.rewards {
             if !this.items.Has(r.id)
                 continue                      ; deleted: not tracked
@@ -1461,14 +1483,22 @@ class Nexus {
             if IsCurrency(it.type)
                 continue
             nm := (r.HasOwnProp("name") && r.name != "") ? r.name : it.name
-            if r.HasOwnProp("wish")
+            rar := DropRarity(nm, r.rarity)
+            chest := (it.type = "chest")
+            label := (chest || RegExMatch(nm, "i)\b" rar "\b")) ? nm : StrTitle(rar) " " nm
+            w := r.HasOwnProp("wish")
+            if w
                 wish.Push(nm)
-            else if ((r.rarity = "legendary" || r.rarity = "mythic") && it.type != "chest")
-                rare.Push(RegExMatch(nm, "i)\b" r.rarity "\b") ? nm : StrTitle(r.rarity) " " nm)
+            else if (!chest && (rar = "legendary" || rar = "mythic" || rar = "divine"))
+                rare.Push(label)
+            if (w && this.dcWish)
+                continue                      ; posted as a wishlist drop
+            if ((!chest && InStr("," this.dcRars ",", "," rar ",")) || WatchHit(nm, this.dcNames))
+                post.Push(label)
         }
-        shot := ""
-        if ((rare.Length || wish.Length) && rd.HasOwnProp("shot") && IsObject(rd.shot))
-            shot := this.SaveShot(rd, wish.Length ? wish[1] : rare[1])
+        shot := "", keep := (rare.Length || wish.Length)
+        if ((keep || (post.Length && this.dcShot && this.dcUrl != "")) && rd.HasOwnProp("shot") && IsObject(rd.shot))
+            shot := this.SaveShot(rd, wish.Length ? wish[1] : rare.Length ? rare[1] : post[1], keep)
         rd.shot := 0                      ; frees the picture
         if (this.dcUrl = "")
             return
@@ -1476,9 +1506,8 @@ class Nexus {
         if this.dcWish
             for n in wish
                 lines.Push("Wishlist drop: **" n "**")
-        if this.dcRare
-            for n in rare
-                lines.Push("Rare drop: **" n "**")
+        for n in post
+            lines.Push("Drop: **" n "**")
         if !lines.Length
             return
         where := Trim((rd.HasOwnProp("map") ? rd.map : "") " - " (rd.HasOwnProp("diff") ? rd.diff : ""), " -")
@@ -1503,8 +1532,10 @@ class Nexus {
 
     ; Saves a round's screenshot as JPG: "Nexus Rewards\Drops" with Drop
     ; screenshots on, else only a temp file for the Discord message
-    SaveShot(rd, label) {
-        dir := this.shotOn ? this.rwDir "\Drops" : A_Temp "\Nexus Drops"
+    ; keep: a rare or wishlist drop (kept in Drops while Drop screenshots is on);
+    ; otherwise the picture is only for the Discord alert
+    SaveShot(rd, label, keep := true) {
+        dir := (keep && this.shotOn) ? this.rwDir "\Drops" : A_Temp "\Nexus Drops"
         try DirCreate(dir)
         stamp := RegExReplace(rd.time, "[: ]", "-")
         p := dir "\" stamp " " Trim(SubStr(RegExReplace(label, "[^A-Za-z0-9 '\-]"), 1, 40)) ".jpg"
@@ -1762,6 +1793,11 @@ class Nexus {
             && (m := TooltipPerk(words, base, r.rarity, true))) {
             it.type := "perk", it.name := StrTitle(m.rarity) " Perk"
             this.SaveItem(it)
+            for id, o in this.items                 ; that rarity's perk icon is known already: a look-alike
+                if (id != it.id && o.type = "perk" && o.name = it.name && !this.SameOf(o)) {
+                    this.SetSame(it.id, id)
+                    break
+                }
             return m.name
         }
         return TooltipName(words, base)
@@ -1827,7 +1863,8 @@ class Nexus {
                 if this.b64.Has(it.id)
                     this.b64.Delete(it.id)
             }
-            out.Push({id: it.id, rarity: rarity, count: SlotCount(d, sl, words), name: ""
+            ; its own picture is kept (above); a look-alike counts as its "Same as" item
+            out.Push({id: this.Canon(it).id, rarity: rarity, count: SlotCount(d, sl, words), name: ""
                 , sx: d.ox + sl.x, sy: d.oy + sl.y, ss: sl.s})
         }
         return out
@@ -1862,7 +1899,7 @@ class Nexus {
                 this.session[key].count += r.count
             else
                 this.session[key] := {id: r.id, rarity: r.rarity, count: r.count, name: name}
-            if ((r.rarity = "legendary" || r.rarity = "mythic") && !this.IsCur(r.id))
+            if (!this.IsCur(r.id) && InStr("," this.rareRars ",", "," r.rarity ","))    ; Missions > Rare drop sound
                 rare := true
         }
         if bp
@@ -1892,14 +1929,14 @@ class Nexus {
             if RegExMatch(sec, "^ignore (\d+)$", &m) {      ; deleted on the Missions page (DeleteItem)
                 id := Integer(m[1])
                 this.ignored[id] := {id: id, name: IniRead(f, sec, "name", "New item")
-                    , type: IniRead(f, sec, "type", "other"), sig: SigFromStr(IniRead(f, sec, "sig", ""))}
+                    , type: IniRead(f, sec, "type", "other"), sig: SigFromStr(IniRead(f, sec, "sig", "")), same: IniInt(f, sec, "same")}
                 continue
             }
             if !RegExMatch(sec, "^item (\d+)$", &m)
                 continue
             id := Integer(m[1])
             this.items[id] := {id: id, name: IniRead(f, sec, "name", "New item")
-                , type: IniRead(f, sec, "type", "other"), sig: SigFromStr(IniRead(f, sec, "sig", ""))}
+                , type: IniRead(f, sec, "type", "other"), sig: SigFromStr(IniRead(f, sec, "sig", "")), same: IniInt(f, sec, "same")}
         }
         ; Starting items are added when missing (also to an older items.ini).
         ; An item that turns out to be one of them takes its name and type if it
@@ -1920,13 +1957,28 @@ class Nexus {
                 if gone
                     continue
                 id := (this.items.Has(seed.id) || this.ignored.Has(seed.id)) ? this.NextItemId() : seed.id
-                this.items[id] := {id: id, name: seed.name, type: seed.type, sig: seed.sig}
+                this.items[id] := {id: id, name: seed.name, type: seed.type, sig: seed.sig, same: 0}
                 this.SaveItem(this.items[id])
             } else if ((found.type = "other" && (RegExMatch(found.name, "^New item \d+$") || found.name = seed.name))
                 || (seed.HasOwnProp("was") && found.name = seed.was)) {
                 found.name := seed.name, found.type := seed.type
                 this.SaveItem(found)
             }
+        }
+        this.SameCheck()
+    }
+
+    SameOf(it) => (it.HasOwnProp("same") && IsInteger(it.same)) ? Integer(it.same) : 0
+
+    ; "Same as" points at a tracked item that is its own item (no chains)
+    SameCheck() {
+        for id, it in this.items {
+            t := this.SameOf(it), hops := 0
+            while (t && this.items.Has(t) && this.SameOf(this.items[t]) && hops < 5)
+                t := this.SameOf(this.items[t]), hops++
+            t := (t && t != id && this.items.Has(t) && !this.SameOf(this.items[t])) ? t : 0
+            if (t != this.SameOf(it))
+                it.same := t, this.SaveItem(it)
         }
     }
 
@@ -1944,7 +1996,14 @@ class Nexus {
         IniWrite(it.name, f, sec, "name")
         IniWrite(it.type, f, sec, "type")
         IniWrite(SigToStr(it.sig), f, sec, "sig")
+        if this.SameOf(it)
+            IniWrite(this.SameOf(it), f, sec, "same")
+        else
+            try IniDelete(f, sec, "same")
     }
+
+    ; The item an icon counts as: the one it was set "Same as" (Missions page)
+    Canon(it) => (it && this.SameOf(it) && this.items.Has(this.SameOf(it))) ? this.items[this.SameOf(it)] : it
 
     IconPath(id) => this.rwDir "\icons\" id ".png"
 
@@ -1971,7 +2030,7 @@ class Nexus {
     ; stops tracking it. Its name, type and fingerprint move to "ignore <id>"
     ; in items.ini, so its icon is skipped on reward screens from then on (not
     ; counted, logged, alerted or shown), and it leaves this session's totals.
-    ; RestoreItems undoes it. 1 = deleted.
+    ; Icons set "Same as" it go with it. RestoreItems undoes it. 1 = deleted.
     DeleteItem(id) {
         id := Integer(id)
         if !this.items.Has(id)
@@ -1981,6 +2040,8 @@ class Nexus {
             IniWrite(it.name, f, "ignore " id, "name")
             IniWrite(it.type, f, "ignore " id, "type")
             IniWrite(SigToStr(it.sig), f, "ignore " id, "sig")
+            if this.SameOf(it)
+                IniWrite(this.SameOf(it), f, "ignore " id, "same")
             IniDelete(f, "item " id)
         } catch
             return 0
@@ -1995,6 +2056,12 @@ class Nexus {
                 gone.Push(key)
         for key in gone
             this.session.Delete(key)
+        alias := []
+        for oid, o in this.items
+            if (this.SameOf(o) = id)
+                alias.Push(oid)
+        for oid in alias
+            this.DeleteItem(oid)
         return 1
     }
 
@@ -2010,12 +2077,13 @@ class Nexus {
             cnt++
         }
         this.ignored := Map()
+        this.SameCheck()
         return cnt
     }
 
     NewItem(sig) {
         id := this.NextItemId()
-        it := {id: id, name: "New item " id, type: "other", sig: sig}
+        it := {id: id, name: "New item " id, type: "other", sig: sig, same: 0}
         this.items[id] := it
         this.SaveItem(it)
         return it
@@ -2031,6 +2099,48 @@ class Nexus {
         if RegExMatch(type, "^(gold|silver|gems|exp|bpxp|perk|chest|artifact|serum|other)$")
             this.items[id].type := type
         this.SaveItem(this.items[id])
+        return 1
+    }
+
+    ; Missions page: an icon that is another item drawn a little differently
+    ; (a perk icon with a letter over its corner) counts as that item from now
+    ; on; target 0 = its own item again. Icons that were the same as this one
+    ; follow it to target, and this session's rounds move over too. 1 = done.
+    SetSame(id, target) {
+        if (!IsInteger(id) || !IsInteger(target))
+            return 0
+        id := Integer(id), target := Integer(target)
+        if (!this.items.Has(id) || (target && !this.items.Has(target)))
+            return 0
+        if (target && this.SameOf(this.items[target]))
+            target := this.SameOf(this.items[target])     ; one step: no chains
+        if (target = id)
+            return 0
+        it := this.items[id]
+        it.same := target
+        this.SaveItem(it)
+        if !target
+            return 1
+        for oid, o in this.items
+            if (this.SameOf(o) = id)
+                o.same := target, this.SaveItem(o)
+        for rd in this.roundLog
+            for r in rd.rewards
+                if (r.id = id)
+                    r.id := target
+        moved := []
+        for key, e in this.session
+            if (e.id = id)
+                moved.Push(key)
+        for key in moved {
+            e := this.session[key]
+            this.session.Delete(key)
+            nk := target "|" e.rarity "|" e.name
+            if this.session.Has(nk)
+                this.session[nk].count += e.count
+            else
+                this.session[nk] := {id: target, rarity: e.rarity, count: e.count, name: e.name}
+        }
         return 1
     }
 
@@ -2090,7 +2200,7 @@ class Nexus {
 
     ; This session's rounds grouped by the reward screen's title ("Mission Completed"):
     ; title <tab> rounds <tab> gold <tab> exp <tab> gems <tab> legendary + mythic items <tab> battle pass XP
-    ;       <tab> timed rounds <tab> their total ms <tab> fastest ms <tab> gold in the timed rounds
+    ;       <tab> timed rounds <tab> their total ms <tab> fastest ms <tab> gold in the timed rounds <tab> silver
     ; (rounds with a map / difficulty set are grouped apart: "Mission Completed  ·  Forest  ·  Severe")
     TitleList() {
         t := Map(), order := []
@@ -2122,7 +2232,7 @@ class Nexus {
         for title in order {
             e := t[title]
             out .= title "`t" e.rounds "`t" e.gold "`t" e.exp "`t" e.gems "`t" e.rare "`t" e.bpxp
-                . "`t" e.timed "`t" e.ms "`t" e.best "`t" e.tgold "`n"
+                . "`t" e.timed "`t" e.ms "`t" e.best "`t" e.tgold "`t" e.silver "`n"
         }
         return RTrim(out, "`n")
     }
@@ -2201,7 +2311,7 @@ class Nexus {
     }
 
     ; history.csv for the History page, oldest first (the last 10,000 rows):
-    ; time <tab> result <tab> item <tab> type <tab> rarity <tab> count <tab> map <tab> difficulty
+    ; time <tab> result <tab> item <tab> type <tab> rarity <tab> count <tab> map <tab> difficulty <tab> item as saved
     HistoryRows() {
         this.LogPending()
         f := this.rwDir "\history.csv"
@@ -2215,11 +2325,82 @@ class Nexus {
                 row.Push("")                  ; rows from before 1.6: no map / difficulty
             for i in [1, 2, 3, 4, 5, 7, 8]
                 row[i] := RegExReplace(row[i], "[\t\r\n]", " ")
+            saved := row[3]                   ; NamePerkRow finds the row by it
             if (row[4] = "perk")              ; a name misread before 1.625 ("EAVE") shows as "Rare Perk"
                 row[3] := (m := PerkMatch(row[3], row[5])) ? m.name : Trim(StrTitle(row[5]) " Perk")
-            out .= row[1] "`t" row[2] "`t" row[3] "`t" row[4] "`t" row[5] "`t" Integer(row[6]) "`t" row[7] "`t" row[8] "`n"
+            out .= row[1] "`t" row[2] "`t" row[3] "`t" row[4] "`t" row[5] "`t" Integer(row[6]) "`t" row[7] "`t" row[8] "`t" saved "`n"
         }
         return RTrim(out, "`n")
+    }
+
+    ; History page: names a perk row whose name wasn't read ("Rare Perk").
+    ; The first history.csv row with this time, result, saved item text and
+    ; rarity (and no perk name PerkMatch reads) takes the game perk's name,
+    ; and the perk counts in the collection (perks.ini). If the round is from
+    ; this session, its reward takes the name too. No alerts, no goals.
+    ; 1 = done; 0 = not a game perk, no such row, or history.csv is in use.
+    NamePerkRow(time, result, saved, rarity, name) {
+        name := GamePerkName(name)
+        if (name = "" || time = "")
+            return 0
+        this.LogPending()
+        f := this.rwDir "\history.csv"
+        txt := ""
+        try txt := FileRead(f, "UTF-8")
+        rows := StrSplit(txt, "`n"), hit := 0, cnt := 0
+        for i, rowTxt in rows {
+            if (SubStr(rowTxt, 1, StrLen(time)) != time)
+                continue
+            fl := CsvFields(RTrim(rowTxt, "`r"))
+            if (fl.Length < 6 || fl[1] != time || fl[4] != "perk" || fl[5] != rarity || !IsInteger(fl[6])
+                || RegExReplace(fl[2], "[\t\r\n]", " ") != result || RegExReplace(fl[3], "[\t\r\n]", " ") != saved
+                || PerkMatch(fl[3], fl[5]))
+                continue
+            fl[3] := name
+            rows[i] := RTrim(CsvRow(fl), "`r`n") (SubStr(rowTxt, -1) = "`r" ? "`r" : "")
+            hit := i, cnt := Integer(fl[6])
+            break
+        }
+        if !hit
+            return 0
+        tmp := f ".tmp"
+        try {
+            try FileDelete(tmp)
+            FileAppend(JoinList(rows, "`n"), tmp, "UTF-8")
+            FileMove(tmp, f, 1)
+        } catch
+            return 0
+        if !this.perks.Has(name)
+            this.perks[name] := {count: 0, first: time}
+        e := this.perks[name]
+        e.count += cnt
+        if (StrCompare(time, e.first) < 0)
+            e.first := time
+        try IniWrite(e.count "|" e.first, this.rwDir "\perks.ini", "perks", name)
+        for rd in this.roundLog {
+            if (rd.time != time || rd.title != result)
+                continue
+            for r in rd.rewards {
+                if (r.HasOwnProp("got") || r.rarity != rarity || !this.items.Has(r.id) || this.items[r.id].type != "perk"
+                    || (r.name != "" ? r.name : this.items[r.id].name) != saved)
+                    continue
+                r.got := true                     ; counted above
+                old := r.id "|" r.rarity "|" r.name
+                r.name := name
+                if this.session.Has(old) {
+                    this.session[old].count -= r.count
+                    if (this.session[old].count <= 0)
+                        this.session.Delete(old)
+                    key := r.id "|" r.rarity "|" name
+                    if this.session.Has(key)
+                        this.session[key].count += r.count
+                    else
+                        this.session[key] := {id: r.id, rarity: r.rarity, count: r.count, name: name}
+                }
+                return 1
+            }
+        }
+        return 1
     }
 
     ; ----- Perk collection and wishlist -----
@@ -2309,6 +2490,10 @@ class Nexus {
         e := this.perks[name]
         e.count += r.count
         try IniWrite(e.count "|" e.first, this.rwDir "\perks.ini", "perks", name)
+        pr := GamePerkRarity(name)            ; its own rarity is picked for the Rare drop sound, its bar's wasn't (a Divine perk)
+        if (this.rareAlert && !this.wishlist.Has(name) && pr != r.rarity
+            && InStr("," this.rareRars ",", "," pr ",") && !InStr("," this.rareRars ",", "," r.rarity ","))
+            this.Cue("rare", true)
         if this.wishlist.Has(name) {
             r.wish := true                     ; for the screenshot and the Discord alert
             if this.wishAlert
@@ -2389,12 +2574,13 @@ class Nexus {
     }
 
     ; Items for the Missions page: id <tab> name <tab> type <tab> icon <tab> deleted (1 = not tracked)
+    ; <tab> the id of the item it is "Same as" (0 = its own item)
     ItemList() {
         out := ""
         for id, it in this.items
-            out .= id "`t" it.name "`t" it.type "`t" this.IconData(id) "`t0`n"
+            out .= id "`t" it.name "`t" it.type "`t" this.IconData(id) "`t0`t" this.SameOf(it) "`n"
         for id, it in this.ignored
-            out .= id "`t" it.name "`t" it.type "`t`t1`n"
+            out .= id "`t" it.name "`t" it.type "`t`t1`t" this.SameOf(it) "`n"
         return RTrim(out, "`n")
     }
 
@@ -2459,8 +2645,9 @@ class Nexus {
         if !IsObject(s)
             return 0
         f := this.rwDir "\sessions.csv"
+        this.SessionHeader(f)
         row := (FileExist(f) ? "" : CsvRow(SessionColumns()))
-            . CsvRow([s.start, s.end, s.minutes, s.rounds, s.gold, s.exp, s.gems, s.bpxp, s.rare, s.best, s.where])
+            . CsvRow([s.start, s.end, s.minutes, s.rounds, s.gold, s.exp, s.gems, s.bpxp, s.rare, s.best, s.where, s.silver])
         try {
             DirCreate(this.rwDir)
             FileAppend(row, f, "UTF-8")
@@ -2468,8 +2655,26 @@ class Nexus {
         return s
     }
 
+    ; A sessions.csv from before 1.630 has no Silver column: its header line
+    ; gets it once (old rows just end a column early). Skipped while locked.
+    SessionHeader(f) {
+        if (this.HasOwnProp("sessHeadOk") || !FileExist(f))
+            return
+        old := CsvRow(["Start", "End", "Minutes", "Rounds", "Gold", "EXP", "Gems", "BP XP", "Legendary + mythic", "Best drop", "Where"])
+        try {
+            txt := FileRead(f, "UTF-8")
+            if (SubStr(txt, 1, StrLen(old)) == old) {
+                tmp := f ".tmp"
+                try FileDelete(tmp)
+                FileAppend(CsvRow(SessionColumns()) SubStr(txt, StrLen(old) + 1), tmp, "UTF-8")
+                FileMove(tmp, f, 1)
+            }
+            this.sessHeadOk := true
+        }
+    }
+
     ; sessions.csv for the History page, oldest first (the last 200):
-    ; start <tab> end <tab> minutes <tab> rounds <tab> gold <tab> exp <tab> gems <tab> bp xp <tab> rare <tab> best <tab> where
+    ; start <tab> end <tab> minutes <tab> rounds <tab> gold <tab> exp <tab> gems <tab> bp xp <tab> rare <tab> best <tab> where <tab> silver
     SessionRows() {
         f := this.rwDir "\sessions.csv"
         if !FileExist(f)
@@ -2478,8 +2683,10 @@ class Nexus {
         for row in CsvRead(f, 200) {
             if (row.Length < 11 || row[1] = "Start" || !IsInteger(row[4]))
                 continue
+            while (row.Length < 12)
+                row.Push("0")                 ; from before 1.630: no Silver column
             ln := ""
-            Loop 11
+            Loop 12
                 ln .= (A_Index = 1 ? "" : "`t") RegExReplace(row[A_Index], "[\t\r\n]", " ")
             out .= ln "`n"
         }
@@ -2487,10 +2694,10 @@ class Nexus {
     }
 
     ; ----- Goals: up to 3, counted from when they were set -----
-    ; type = gold | exp | gems | bpxp | rounds (earned since) | tier (battle
+    ; type = gold | silver | exp | gems | bpxp | rounds (earned since) | tier (battle
     ; pass tier to reach) | perk (that perk got since). 1 = added, 0 = not valid.
     GoalAdd(type, target, perk := "") {
-        if (this.goals.Length >= 3 || !RegExMatch(type, "^(gold|exp|gems|bpxp|rounds|tier|perk)$"))
+        if (this.goals.Length >= 3 || !RegExMatch(type, "^(gold|silver|exp|gems|bpxp|rounds|tier|perk)$"))
             return 0
         if (type = "perk") {
             if ((perk := GamePerkName(perk)) = "")
@@ -2576,7 +2783,7 @@ class Nexus {
     DcTest() {
         if (this.dcUrl = "")
             return 0
-        this.DcSend("Nexus is connected. The alerts you turned on in Settings > Alerts will show up here.")
+        this.DcSend("Nexus is connected. The alerts you picked on the Discord page will show up here.")
         return 1
     }
 
@@ -3328,6 +3535,8 @@ class NexusBridge {
     SetItem(id, name, type) => this.app.SetItem(String(id), String(name), String(type))
     DeleteItem(id) => this.app.DeleteItem(String(id))
     RestoreItems() => this.app.RestoreItems()
+    SetSame(id, target) => this.app.SetSame(String(id), String(target))
+    NamePerkRow(time, result, saved, rarity, name) => this.app.NamePerkRow(String(time), String(result), String(saved), String(rarity), String(name))
     ResetSession() => this.app.ResetSession()
     PreviewMission() => SetTimer(ObjBindMethod(this.app, "PreviewMission"), -1)
     Version() => NexusVersion
@@ -3616,7 +3825,7 @@ ListHas(arr, v) {
 
 HistoryColumns() => ["Time", "Result", "Item", "Type", "Rarity", "Count", "Map", "Difficulty"]
 
-SessionColumns() => ["Start", "End", "Minutes", "Rounds", "Gold", "EXP", "Gems", "BP XP", "Legendary + mythic", "Best drop", "Where"]
+SessionColumns() => ["Start", "End", "Minutes", "Rounds", "Gold", "EXP", "Gems", "BP XP", "Legendary + mythic", "Best drop", "Where", "Silver"]
 
 ; Epoch milliseconds (EpochMs) as local "yyyy-MM-dd HH:mm:ss"
 EpochLocal(ms) {
@@ -3652,7 +3861,7 @@ GoalsParse(s) {
     out := []
     for part in StrSplit(s, "|") {
         p := StrSplit(part, ":")
-        if (p.Length < 4 || !RegExMatch(p[1], "^(gold|exp|gems|bpxp|rounds|tier|perk)$") || !IsInteger(p[2]) || !IsInteger(p[3]))
+        if (p.Length < 4 || !RegExMatch(p[1], "^(gold|silver|exp|gems|bpxp|rounds|tier|perk)$") || !IsInteger(p[2]) || !IsInteger(p[3]))
             continue
         perk := (p.Length >= 5) ? GamePerkName(p[5]) : ""
         if (p[1] = "perk" && perk = "")
@@ -3671,14 +3880,14 @@ GoalsStr(goals) {
     return s
 }
 
-GoalUnit(g) => (g.type = "gold") ? "gold" : (g.type = "exp") ? "EXP" : (g.type = "gems") ? "gems" : (g.type = "bpxp") ? "BP XP" : (g.type = "rounds") ? "rounds" : (g.type = "tier") ? "tier" : g.perk
+GoalUnit(g) => (g.type = "gold") ? "gold" : (g.type = "silver") ? "silver" : (g.type = "exp") ? "EXP" : (g.type = "gems") ? "gems" : (g.type = "bpxp") ? "BP XP" : (g.type = "rounds") ? "rounds" : (g.type = "tier") ? "tier" : g.perk
 
 GoalLabel(g) => (g.type = "perk") ? "Get " g.perk : (g.type = "tier") ? "Battle pass tier " g.target : NumFmt(g.target) " " GoalUnit(g)
 
 ; The text of a session summary (Discord)
 SessionText(s) {
     t := "Session ended: **" s.rounds (s.rounds = 1 ? " round" : " rounds") "** in " DurText(s.minutes)
-    t .= "`n" NumFmt(s.gold) " gold · " NumFmt(s.exp) " EXP · " NumFmt(s.gems) " gems · " NumFmt(s.bpxp) " BP XP"
+    t .= "`n" NumFmt(s.gold) " gold · " ((s.HasOwnProp("silver") && s.silver) ? NumFmt(s.silver) " silver · " : "") NumFmt(s.exp) " EXP · " NumFmt(s.gems) " gems · " NumFmt(s.bpxp) " BP XP"
     if (s.minutes >= 5)
         t .= " · " ShortNum(s.gold * 60 / s.minutes) " gold/h"
     if (s.best != "")
@@ -4497,6 +4706,61 @@ GamePerkName(n) {
     return ""
 }
 
+; A game perk's rarity ("" if the name isn't a game perk)
+GamePerkRarity(n) {
+    n := Trim(n)
+    for p in GamePerks()
+        if (p[1] = n)
+            return p[2]
+    return ""
+}
+
+; The rarity a drop counts as for alerts: a named game perk's own rarity (a
+; Divine perk too, whose bar color Nexus doesn't know), divine for a Divine
+; Fragment, otherwise its bar color
+DropRarity(name, bar) {
+    if ((r := GamePerkRarity(name)) != "")
+        return r
+    return RegExMatch(name, "i)\bdivine\b") ? "divine" : bar
+}
+
+; True if name has one of the "|"-separated words in it (any letter case)
+WatchHit(name, list) {
+    for w in StrSplit(list, "|")
+        if (w != "" && InStr(name, w))
+            return true
+    return false
+}
+
+; A rarity list setting ("legendary,mythic"): known rarities only, in order
+RarList(s) {
+    out := ""
+    for r in ["common", "uncommon", "rare", "epic", "legendary", "mythic", "divine"]
+        if InStr("," s ",", "," r ",")
+            out .= (out = "" ? "" : ",") r
+    return out
+}
+
+; The Discord names list: up to 20 names of 3 to 30 characters, "|" between
+WatchNames(s) {
+    out := [], seen := Map(), seen.CaseSense := false
+    for w in StrSplit(s, "|") {
+        w := SubStr(Trim(RegExReplace(w, "[\t\r\n]", " ")), 1, 30)
+        if (StrLen(w) < 3 || seen.Has(w))
+            continue
+        seen[w] := 1, out.Push(w)
+        if (out.Length >= 20)
+            break
+    }
+    return JoinList(out, "|")
+}
+
+; An ini value as a whole number (0 if it's missing or not a number)
+IniInt(f, sec, key) {
+    v := IniRead(f, sec, key, "0")
+    return IsInteger(v) ? Integer(v) : 0
+}
+
 ; Finds which [name, group] entry of list an OCR'd name is, or 0 (item names
 ; like the raid chests; perks use PerkMatch).
 ; Compares letters only, against the whole name and against its start (for
@@ -4800,10 +5064,10 @@ body{font-family:'Segoe UI',Tahoma,sans-serif;font-size:13px;-ms-user-select:non
 .winbtn.close:hover{background:#e81123;color:#fff}
 .side{position:absolute;left:0;top:46px;width:196px;bottom:0;padding:16px 12px;transition:background-color .4s,border-color .4s}
 .navlist{position:relative}
-.nav{position:relative;height:36px;line-height:36px;padding-left:14px;margin-bottom:5px;border-radius:10px;font-size:13px;font-weight:600;transition:background-color .25s,color .25s,padding-left .3s}
+.nav{position:relative;height:33px;line-height:33px;padding-left:14px;margin-bottom:4px;border-radius:10px;font-size:13px;font-weight:600;transition:background-color .25s,color .25s,padding-left .3s}
 .nav .ico{display:inline-block;width:28px;font-size:15px;vertical-align:-2px;transition:color .25s}
 .nav.active{padding-left:20px}
-.indicator{position:absolute;left:-12px;top:9px;width:4px;height:18px;border-radius:0 4px 4px 0;transition:top .4s cubic-bezier(.2,.9,.2,1),background-color .4s}
+.indicator{position:absolute;left:-12px;top:8px;width:4px;height:18px;border-radius:0 4px 4px 0;transition:top .4s cubic-bezier(.2,.9,.2,1),background-color .4s}
 .sidefoot{position:absolute;left:12px;right:12px;bottom:16px}
 .pill{display:flex;align-items:center;padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;margin-bottom:10px}
 .dot{width:8px;height:8px;border-radius:50%;margin-right:9px;background:#6b7280;transition:background-color .3s,box-shadow .3s}
@@ -4905,14 +5169,25 @@ input[type=range]::-ms-tooltip{display:none}
 #itemList{margin-top:8px}
 .irow{display:flex;align-items:center;padding:8px 0}
 .irow img,.irow .noimg{width:34px;height:34px;border-radius:8px;margin-right:12px}
-.irow .txtin{width:200px;height:32px;margin-right:10px}
-.irow .rsel{width:120px}
+.irow .txtin{width:136px;height:32px;margin-right:10px}
+.irow .rsel{width:104px}
+.irow .rsel.isame{width:136px;margin-left:8px}
+.irow .txtin[disabled],.irow .rsel.itype[disabled]{opacity:.45}
 .itag{margin-left:12px;font-size:11.5px;font-weight:700}
 .irow .itag{flex:1}
 .idel{width:30px;padding:0;text-align:center}
 .idel .ico{margin-right:0;font-size:13px;vertical-align:-2px}
 .btn.ghost.idel.arm{background:#E5484D;color:#FFFFFF;border-color:#E5484D}
 .idone .desc{flex:1;margin-right:10px}
+.irow .itag{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hrow .hname{width:124px;height:24px;font-size:11.5px;margin-left:6px;padding:0 4px}
+#hDays .hrow span,#hSess .hrow span{width:62px}
+#hDays .hrow span:last-child{width:88px}
+#hDays .hrow span.hd,#hSess .hrow span.hd{width:96px}
+#hSess .hrow span.hg{flex:1;width:auto}
+#lkList .hrow span.hr{width:104px}
+#dcNameChips{margin-top:12px}
+#sndRarChips .rchip{padding:0 10px;margin:10px 6px 0 0;height:26px;line-height:24px;font-size:11.5px}
 .chead{display:flex;align-items:center;margin-bottom:6px}
 .chead .grow{flex:1;padding-right:14px}
 .ckeys{flex:1;display:flex;flex-wrap:wrap;align-items:center;padding-right:8px}
@@ -5012,6 +5287,7 @@ NexusBody() {
 <div class='nav' data-page='perks'><i class='ico'>&#xE734;</i>Perks</div>
 <div class='nav' data-page='history'><i class='ico'>&#xE81C;</i>History</div>
 <div class='nav' data-page='planner'><i class='ico'>&#xE787;</i>Planner</div>
+<div class='nav' data-page='discord'><i class='ico'>&#xE8BD;</i>Discord</div>
 <div class='nav' data-page='settings'><i class='ico'>&#xE713;</i>Settings</div>
 </div>
 <div class='sidefoot'>
@@ -5107,7 +5383,7 @@ NexusBody() {
 <div class='row'><div class='grow'><div class='title'>Track rewards</div><div class='desc'>Reads the reward screen after missions, raids and waves. It never clicks or presses keys.</div></div><div class='toggle' data-key='missionTrack'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Auto-read perk names</div><div class='desc'>Moves your mouse over each perk to show its name, then puts it back. Your mouse is locked for about half a second per perk. Off: rest your mouse on a perk yourself.</div></div><div class='toggle' data-key='autoHover'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Mission overlay</div><div class='desc'>Shows what you got for 8 seconds. Clicks pass through it.</div></div><div class='toggle' data-key='missionOverlay'><div class='knob'></div></div></div>
-<div class='row'><div class='grow'><div class='title'>Rare drop sound</div><div class='desc'>A brighter sound when a legendary or mythic item drops. Plays even with Sound cues off.</div></div><div class='toggle' data-key='rareAlert'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Rare drop sound</div><div class='desc'>A brighter sound when an item or perk of a rarity picked here drops (by its bar color, or a perk's own rarity once its name is read). Plays even with Sound cues off.</div><div id='sndRarChips'></div></div><div class='toggle' data-key='rareAlert'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Save history (CSV)</div><div class='desc'>Adds each round to history.csv in the Nexus Rewards folder once its reward screen closes. Opens in Excel or Google Sheets.</div></div><div class='btn ghost sm openhist' style='margin:0 12px 0 0'>Open</div><div class='toggle' data-key='csvLog'><div class='knob'></div></div></div>
 <div class='row'><div class='grow'><div class='title'>Overlay corner</div><div class='desc'>Sits under the status overlay if both use the same corner</div></div><div class='seg sm' data-key='missionPos' data-w='64'><div class='glider'></div><div class='sopt' data-val='tl'>Top L</div><div class='sopt' data-val='tr'>Top R</div><div class='sopt' data-val='bl'>Bot L</div><div class='sopt' data-val='br'>Bot R</div></div></div>
 </div>
@@ -5118,7 +5394,7 @@ NexusBody() {
 </div>
 <div class='card'>
 <div class='title'>Reward items</div>
-<div class='desc'>Nexus learns each item by its icon the first time it shows up. Name new items and pick a type so they get the right color. The bin deletes an item: Nexus stops tracking it and skips its icon on reward screens until you click Track again.</div>
+<div class='desc'>Nexus learns each item by its icon the first time it shows up. Name new items and pick a type so they get the right color. If an icon is an item you already have drawn a little differently (a letter over its corner), pick Same as: it counts as that item from then on. The bin deletes an item: Nexus stops tracking it and skips its icon on reward screens until you click Track again.</div>
 <div id='itemList'></div>
 </div>
 </div>
@@ -5133,11 +5409,11 @@ NexusBody() {
 <div class='page' id='page-history'>
 <div class='pagehead'><h2>History</h2><div class='btn ghost sm histload'>Refresh</div><div class='btn ghost sm openhist'>Open CSV</div></div>
 <div class='card'><div class='hfilt'><select class='rsel hsel' id='hDay'></select><select class='rsel hsel' id='hRes'></select><select class='rsel hsel' id='hMap'></select><select class='rsel hsel' id='hDiff'></select></div><div class='hfilt' style='margin-top:8px'><input type='text' class='txtin' id='hItem' maxlength='30' placeholder='Item name contains...'></div><div class='desc' id='hNote' style='margin-top:8px'></div></div>
-<div class='card'><div class='chead'><div class='grow'><div class='title'>Last 14 days</div><div class='desc'>Per day, with the filters above except the day. Daily totals below has the numbers.</div></div><div class='seg sm' id='chartSeg'><div class='glider' id='cglider'></div><div class='copt active' data-m='gold'>Gold</div><div class='copt' data-m='exp'>EXP</div><div class='copt' data-m='bpxp'>BP XP</div><div class='copt' data-m='rounds'>Rounds</div></div></div><div class='chartbox'><canvas id='hChart' width='580' height='170'></canvas><div class='ctip' id='hTip'></div></div></div>
+<div class='card'><div class='chead'><div class='grow'><div class='title'>Last 14 days</div><div class='desc'>Per day, with the filters above except the day. Daily totals below has the numbers.</div></div><div class='seg sm' id='chartSeg'><div class='glider' id='cglider'></div><div class='copt active' data-m='gold'>Gold</div><div class='copt' data-m='silver'>Silver</div><div class='copt' data-m='exp'>EXP</div><div class='copt' data-m='bpxp'>BP XP</div><div class='copt' data-m='rounds'>Rounds</div></div></div><div class='chartbox'><canvas id='hChart' width='580' height='170'></canvas><div class='ctip' id='hTip'></div></div></div>
 <div class='card'><div class='title'>Drops by rarity</div><div class='desc'>Items and perks in the rows that match the filters (gold, gems, EXP, BP XP and chests left out)</div><div id='hRar'></div></div>
 <div class='card'><div class='title'>Daily totals</div><div class='htab' id='hDays'></div></div>
 <div class='card'><div class='title'>Sessions</div><div class='desc'>Saved to sessions.csv when you click Reset on Home or close Nexus. A restart for an update keeps the session going.</div><div class='htab' id='hSess'></div></div>
-<div class='card'><div class='title' id='hRowsTitle'>Rows</div><div class='htab' id='hRows'></div></div>
+<div class='card'><div class='title' id='hRowsTitle'>Rows</div><div class='desc'>A perk whose name wasn't read shows as its rarity's perk. Pick its name in the box next to it and it counts on the Perks page.</div><div class='htab' id='hRows'></div></div>
 </div>
 <div class='page' id='page-planner'>
 <div class='pagehead'><h2>Planner</h2>
@@ -5165,7 +5441,29 @@ NexusBody() {
 <div class='row' style='padding:0'><div class='grow'><div class='title'>Drop chances</div><div class='desc'>From the game's drop tables. Luck is your luck multiplier (1 = no boost); items marked luck are scaled by it.</div></div><select class='rsel psel' id='dMap'></select><select class='rsel psel' id='dDiff'></select><input type='text' class='txtin bpin' id='dLuck' maxlength='5' placeholder='Luck'></div>
 </div>
 <div class='card'><div class='title' id='dTitle'>Missions</div><div class='htab' id='dList'></div></div>
+<div class='card'><div class='title' id='lkTitle'>Your drops vs. the odds</div><div class='desc' id='lkNote'></div><div class='htab' id='lkList'></div></div>
 <div class='card'><div class='row' style='padding:0'><div class='grow'><div class='title'>Raid chests</div><div class='desc'>Raider's Chest (free) and Emperor's Trove (premium). The game's weights as percent; items marked luck are scaled by your luck first.</div></div><select class='rsel psel' id='dRaid'></select><select class='rsel psel' id='dRDiff'></select></div><div class='htab' id='dRaidList'></div></div>
+</div>
+</div>
+<div class='page' id='page-discord'>
+<div class='pagehead'><h2>Discord</h2><div class='chip'><span class='dot' id='dcDot'></span><span id='dcState'>No webhook</span></div></div>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Discord webhook</div><div class='desc'>Copy a webhook link from your own server (Server Settings, Integrations, Webhooks, Copy Webhook URL), paste it here (Ctrl+V or right-click) and click Save. With the box empty, Save uses your clipboard. Nexus only posts to it.</div></div><input type='text' class='txtin' id='dcIn' placeholder='https://discord.com/api/webhooks/...'><div class='btn ghost sm dcsave'>Save</div></div>
+<div class='row' style='padding-bottom:0'><div class='grow'><div class='title' id='dcInfo'>No webhook set</div><div class='desc'>The link is kept in Nexus Settings.ini. Anyone with it can post to that channel, so don't share it.</div></div><div class='btn ghost sm dctest'>Test</div><div class='btn ghost sm dcdel'>Remove</div></div>
+</div>
+<div class='card'>
+<div class='title'>Drop alerts</div>
+<div class='desc'>Posts a drop when its rarity is on here, or when its name has one of the names below. A perk counts as its own rarity once its name is read, so Divine perks can be picked too. Chests only post by name. Gold, silver, gems, EXP and BP XP never post.</div>
+<div id='dcRarChips'></div>
+<div class='row' style='padding-bottom:0;margin-top:8px'><div class='grow'><div class='title'>Names</div><div class='desc'>A drop whose name has one of these posts whatever its rarity: a perk like Mighty, or an item like Blood Vial. Up to 20. Click a name to remove it.</div></div><input type='text' class='txtin' id='dcName' maxlength='30' list='dcNameList' placeholder='Perk or item name'><div class='btn ghost sm dcnadd'>Add</div></div>
+<datalist id='dcNameList'></datalist>
+<div class='pchips' id='dcNameChips'></div>
+</div>
+<div class='card'>
+<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Wishlist drops</div><div class='desc'>A perk on your wishlist, whatever its rarity</div></div><div class='toggle' data-key='dcWish'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Goals reached</div><div class='desc'>The goals on Home</div></div><div class='toggle' data-key='dcGoal'><div class='knob'></div></div></div>
+<div class='row'><div class='grow'><div class='title'>Session summary</div><div class='desc'>Rounds, gold, silver, EXP, gems, BP XP and the best drop, when you click Reset on Home or close Nexus</div></div><div class='toggle' data-key='dcSession'><div class='knob'></div></div></div>
+<div class='row' style='padding-bottom:0'><div class='grow'><div class='title'>Attach the screenshot</div><div class='desc'>Drop and wishlist alerts come with a picture of the reward screen</div></div><div class='toggle' data-key='dcShot'><div class='knob'></div></div></div>
 </div>
 </div>
 <div class='page' id='page-settings'>
@@ -5213,16 +5511,10 @@ NexusBody() {
 </div>
 <div class='sub' id='sub-alerts'>
 <div class='card'>
-<div class='row' style='padding-top:0'><div class='grow'><div class='title'>Discord webhook</div><div class='desc'>Copy a webhook link from your own server (Server Settings, Integrations, Webhooks, Copy Webhook URL), paste it here (Ctrl+V or right-click) and click Save. With the box empty, Save uses your clipboard. Nexus only posts to it.</div></div><input type='text' class='txtin' id='dcIn' placeholder='https://discord.com/api/webhooks/...'><div class='btn ghost sm dcsave'>Save</div></div>
-<div class='row'><div class='grow'><div class='title' id='dcInfo'>No webhook set</div><div class='desc'>The link is kept in Nexus Settings.ini. Anyone with it can post to that channel, so don't share it.</div></div><div class='btn ghost sm dctest'>Test</div><div class='btn ghost sm dcdel'>Remove</div></div>
-<div class='row'><div class='grow'><div class='title'>Rare drops</div><div class='desc'>Legendary and mythic items and perks</div></div><div class='toggle' data-key='dcRare'><div class='knob'></div></div></div>
-<div class='row'><div class='grow'><div class='title'>Wishlist drops</div><div class='desc'>A perk on your wishlist</div></div><div class='toggle' data-key='dcWish'><div class='knob'></div></div></div>
-<div class='row'><div class='grow'><div class='title'>Goals reached</div><div class='desc'>The goals on Home</div></div><div class='toggle' data-key='dcGoal'><div class='knob'></div></div></div>
-<div class='row'><div class='grow'><div class='title'>Session summary</div><div class='desc'>Rounds, gold, EXP, gems, BP XP and the best drop, when you click Reset on Home or close Nexus</div></div><div class='toggle' data-key='dcSession'><div class='knob'></div></div></div>
-<div class='row' style='padding-bottom:0'><div class='grow'><div class='title'>Attach the screenshot</div><div class='desc'>Rare and wishlist drop alerts come with a picture of the reward screen</div></div><div class='toggle' data-key='dcShot'><div class='knob'></div></div></div>
+<div class='row' style='padding:0'><div class='grow'><div class='title'>Discord alerts</div><div class='desc'>Your webhook and the drops that get posted are on the Discord page.</div></div><div class='btn ghost sm gobtn' data-go='discord'>Open</div></div>
 </div>
 <div class='card'>
-<div class='row' style='padding:0'><div class='grow'><div class='title'>Drop screenshots</div><div class='desc'>When a legendary, mythic or wishlist item drops, saves a JPG of the game window to the Drops folder in Nexus Rewards.</div></div><div class='btn ghost sm openfolder' data-f='drops' style='margin:0 12px 0 0'>Open</div><div class='toggle' data-key='shotOn'><div class='knob'></div></div></div>
+<div class='row' style='padding:0'><div class='grow'><div class='title'>Drop screenshots</div><div class='desc'>When a legendary, mythic, Divine or wishlist drop shows up, saves a JPG of the game window to the Drops folder in Nexus Rewards.</div></div><div class='btn ghost sm openfolder' data-f='drops' style='margin:0 12px 0 0'>Open</div><div class='toggle' data-key='shotOn'><div class='knob'></div></div></div>
 </div>
 <div class='card'>
 <div class='chead'><div class='grow'><div class='title'>Sounds</div><div class='desc'>Use your own WAV or MP3 for any sound. Choose copies it to the Nexus Sounds folder next to Nexus (you can also drop files there named like rare.wav). 16-bit WAVs follow the volume slider.</div></div><div class='btn ghost sm openfolder' data-f='sounds'>Open folder</div></div>
@@ -5242,17 +5534,17 @@ NexusJS1() {
     (
 window.onerror=function(m,u,l){try{toast('UI error: '+m+' (line '+l+')');}catch(x){}return true;};
 var ahk=null,S={},T=null,FX='255,255,255',RAINC='185,205,255',binding=false,toastT=0;
-var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:'q',hookRightKey:'e',ghUpdate:1,wishAlert:1,hideCap:0,shotOn:1,dcRare:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:'',prestige:0};
-var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:1,hookRightKey:1,ghUpdate:1,wishAlert:1,shotOn:1,dcRare:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:1,prestige:1};
+var DEF={theme:'midnight',weather:'rain',intensity:60,wind:10,speed:100,opacity:100,ontop:0,anim:1,toggleKey:'RShift',hookSide:'both',hookMode:'hold',hookKey:'F',robloxOnly:1,switchKey:'',remaps:'',chatPause:1,overlay:1,overlayPos:'tr',sounds:1,volume:60,profile:'',missionTrack:1,missionOverlay:1,missionPos:'br',rarShow:'common,uncommon,rare,epic,legendary,mythic',autoHover:1,autoUpdate:1,chords:'',overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:'q',hookRightKey:'e',ghUpdate:1,wishAlert:1,hideCap:0,shotOn:1,dcRars:'legendary,mythic,divine',dcNames:'',rareRars:'legendary,mythic,divine',dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:'',prestige:0};
+var NORESET={toggleKey:1,hookKey:1,hookSide:1,hookMode:1,robloxOnly:1,switchKey:1,remaps:1,chatPause:1,overlay:1,overlayPos:1,sounds:1,volume:1,profile:1,missionTrack:1,missionOverlay:1,missionPos:1,rarShow:1,autoHover:1,autoUpdate:1,chords:1,overlayKeys:1,rareAlert:1,csvLog:1,hookLeftKey:1,hookRightKey:1,ghUpdate:1,wishAlert:1,shotOn:1,dcRars:1,dcNames:1,rareRars:1,dcWish:1,dcGoal:1,dcSession:1,dcShot:1,bpDone:1,prestige:1};
 var RAR=[['common','Common','#9CA3AF'],['uncommon','Uncommon','#5EC54F'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D']];
 var ITYPES=[['gold','Gold'],['silver','Silver'],['gems','Gems'],['exp','EXP'],['bpxp','BP XP'],['perk','Perk'],['chest','Chest'],['artifact','Artifact'],['serum','Serum'],['other','Other']];
 var TCOL={gold:'#F5C542',silver:'#BEBCC8',gems:'#7DD3FC',exp:'#C4B5FD',bpxp:'#60A5FA'},lastItems=null;
 var TARGETS=[['q','Q · Left hook'],['e','E · Right hook'],['Space','Space · Boost'],['r','R · Reload'],['LButton','Left click · Slash'],['RButton','Right click · Hold'],['f','F · Block'],['LShift','Shift · Run'],['c','C · Slide'],['LAlt','Alt · Climb'],['b','B · Hook break'],['w','W · Swerve forward'],['a','A · Swerve left'],['s','S · Swerve back'],['d','D · Swerve right'],['1','1 · Skill 1'],['2','2 · Skill 2'],['3','3 · Skill 3'],['4','4 · Skill 4'],['5','5 · Skill 5'],['Tab','Tab · Menu']];
 var chatting=false,R=[],C=[],bindRow=-1;
 var HOOKS={left:['Left Hook','Q'],right:['Right Hook','E'],both:['Double Hook','Q + E']};
-var TOGGLES={ontop:'Always on top',anim:'Animations',robloxOnly:'Roblox only',chatPause:'Pause while chatting',overlay:'Status overlay',sounds:'Sound cues',missionTrack:'Track rewards',missionOverlay:'Mission overlay',autoHover:'Auto-read perk names',autoUpdate:'Update alerts',overlayKeys:'Held keys on overlay',rareAlert:'Rare drop sound',csvLog:'Save history',ghUpdate:'GitHub updates',wishAlert:'Wishlist alert',hideCap:'Hide from screen capture',shotOn:'Drop screenshots',dcRare:'Discord · rare drops',dcWish:'Discord · wishlist drops',dcGoal:'Discord · goals',dcSession:'Discord · session summary',dcShot:'Discord · screenshots'};
+var TOGGLES={ontop:'Always on top',anim:'Animations',robloxOnly:'Roblox only',chatPause:'Pause while chatting',overlay:'Status overlay',sounds:'Sound cues',missionTrack:'Track rewards',missionOverlay:'Mission overlay',autoHover:'Auto-read perk names',autoUpdate:'Update alerts',overlayKeys:'Held keys on overlay',rareAlert:'Rare drop sound',csvLog:'Save history',ghUpdate:'GitHub updates',wishAlert:'Wishlist alert',hideCap:'Hide from screen capture',shotOn:'Drop screenshots',dcWish:'Discord · wishlist drops',dcGoal:'Discord · goals',dcSession:'Discord · session summary',dcShot:'Discord · screenshots'};
 var PRAR=[['common','Common','#9CA3AF'],['rare','Rare','#3B9BFF'],['epic','Epic','#B061FF'],['legendary','Legendary','#FFB020'],['mythic','Mythic','#FF4D6D'],['divine','Divine','#F0ABFC']];
-var curPage='home',PF='all',HIST=[],histT=0,ghAsk=false;
+var curPage='home',PF='all',HIST=[],histT=0,ghAsk=false,HISTT=0,HM=[];
 var macroOn=false,hooking=false;
 var THEMES={
 midnight:{name:'Midnight',bg:'#0c0a18',bg2:'#1a1530',accent:'#8b5cf6',accent2:'#22d3ee',text:'#eeeaff',muted:'#9893b8',on:'#ffffff',dark:1},
@@ -5272,7 +5564,7 @@ rSpeed:['speed',function(v){return v+'%';}],
 rOpacity:['opacity',function(v){return v+'%';}],
 rVolume:['volume',function(v){return v+'%';}]
 };
-var PAGES=['home','odm','remap','profiles','missions','perks','history','planner','settings'],SUBS=['theme','weather','window','macro','alerts'];
+var PAGES=['home','odm','remap','profiles','missions','perks','history','planner','discord','settings'],SUBS=['theme','weather','window','macro','alerts'];
 function $(id){return document.getElementById(id);}
 function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt)e.textContent=txt;return e;}
 function rgba(h,a){var n=parseInt(h.slice(1),16);return 'rgba('+((n>>16)&255)+','+((n>>8)&255)+','+(n&255)+','+a+')';}
@@ -5336,11 +5628,12 @@ return 'html,body{background:'+t.bg+'}'
 +'.ctip{background:'+t.bg2+';border:1px solid '+line+';color:'+t.text+';box-shadow:0 6px 18px rgba(0,0,0,.3)}'
 +'.rbar .rt{background:'+track+'}.wkh,.qrow .qc{color:'+t.muted+'}.qrow.done .qc{color:'+a+'}'
 +'.trow.next{background:'+rgba(a,.10)+'}.dtag{background:'+rgba(a,.15)+';color:'+a+'}'
-+'.sbar:hover,.sbar.drag{background:'+hov+'}.sthumb{background:'+rgba(a,d?.42:.5)+'}.sbar:hover .sthumb,.sbar.drag .sthumb{background:'+a+'}';
++'.sbar:hover,.sbar.drag{background:'+hov+'}.sthumb{background:'+rgba(a,d?.42:.5)+'}.sbar:hover .sthumb,.sbar.drag .sthumb{background:'+a+'}'
++'.nchip{color:'+a+';border-color:'+rgba(a,.55)+';background:'+rgba(a,.12)+'}';
 }
 function applyTheme(name){
 if(!THEMES[name])name='midnight';
-T=THEMES[name];S.theme=name;
+T=THEMES[name];S.theme=name;inkColors();
 FX=T.dark?'255,255,255':'70,82,120';
 RAINC=T.dark?'185,205,255':'70,90,140';
 var old=$('themeCss');if(old)old.parentNode.removeChild(old);
@@ -5350,6 +5643,17 @@ document.getElementsByTagName('head')[0].appendChild(s);
 markActive('themeTiles','data-theme',name);
 if(ahk){try{ahk.SetTheme(T.bg,T.bg2,T.text,T.muted,T.accent,T.on,T.dark?1:0);}catch(x){}}
 }
+var TCOL0=null,RAR0=[],PRAR0=[];
+function mixHex(a,b,t){var x=parseInt(a.slice(1),16),y=parseInt(b.slice(1),16),o='#',sh,v;for(sh=16;sh>=0;sh-=8){v=Math.round(((x>>sh)&255)*(1-t)+((y>>sh)&255)*t);o+=(v<16?'0':'')+v.toString(16).toUpperCase();}return o;}
+function ink(h){return (T&&!T.dark&&/^#[0-9A-Fa-f]{6}$/.test(h))?mixHex(h,T.text,0.45):h;}
+function inkColors(){
+var k,i;
+if(!TCOL0){TCOL0={};for(k in TCOL){if(TCOL.hasOwnProperty(k))TCOL0[k]=TCOL[k];}for(i=0;i<RAR.length;i++)RAR0.push(RAR[i][2]);for(i=0;i<PRAR.length;i++)PRAR0.push(PRAR[i][2]);}
+for(k in TCOL0){if(TCOL0.hasOwnProperty(k))TCOL[k]=ink(TCOL0[k]);}
+for(i=0;i<RAR.length;i++)RAR[i][2]=ink(RAR0[i]);
+for(i=0;i<PRAR.length;i++)PRAR[i][2]=ink(PRAR0[i]);
+}
+function reColor(){renderRarity();lastItems=null;renderItems();renderEarned();renderChips('dcRarChips','dcRars');renderChips('sndRarChips','rareRars');if(curPage==='perks')renderPerks();else if(curPage==='history'){renderHistory();renderSessions();}else if(curPage==='planner')renderPlanner();}
 function markActive(id,attr,val){var c=$(id);if(!c)return;for(var i=0;i<c.children.length;i++){setC(c.children[i],'active',c.children[i].getAttribute(attr)===val);}}
 function buildTiles(){
 var box=$('themeTiles'),k,t,tile,pv,i,d,cols;
@@ -5371,10 +5675,10 @@ box.appendChild(tile);
 function showPage(id){
 var navs=document.querySelectorAll('.nav'),i,idx=0,on;
 for(i=0;i<navs.length;i++){on=navs[i].getAttribute('data-page')===id;setC(navs[i],'active',on);if(on)idx=i;}
-$('ind').style.top=(idx*41+9)+'px';
+$('ind').style.top=(idx*37+8)+'px';
 for(i=0;i<PAGES.length;i++)setC($('page-'+PAGES[i]),'show',PAGES[i]===id);
 curPage=id;sbTick();
-if(id==='perks')renderPerks();else if(id==='history')loadHistory();else if(id==='planner')renderPlanner();
+if(id==='perks')renderPerks();else if(id==='history')loadHistory();else if(id==='planner')renderPlanner();else if(id==='discord')renderDiscord();
 }
 function showSub(id){
 var opts=document.querySelectorAll('#seg .opt'),i,idx=0,on;
@@ -5402,7 +5706,7 @@ var tg=document.querySelectorAll('.toggle');
 for(var i=0;i<tg.length;i++){setC(tg[i],'on',!!S[tg[i].getAttribute('data-key')]);}
 applyAnim();setKeyLabels(S.toggleKey);syncSegs();syncHookUI();renderRemaps();renderChords();renderProfiles();
 syncMission();renderRarity();renderItems();renderEarned();renderTitles();renderBp();
-renderWhere();renderGoals();renderAlerts();
+renderWhere();renderGoals();renderAlerts();renderChips('sndRarChips','rareRars');renderChips('dcRarChips','dcRars');renderNames();
 }
 function lines(s){var o=[],a=String(s||'').split('\n'),i;for(i=0;i<a.length;i++){if(a[i])o.push(a[i].split('\t'));}return o;}
 function icon(src){var m;if(src){m=el('img');m.src=src;return m;}return el('span','noimg');}
@@ -5430,20 +5734,28 @@ if(TCOL[type]){tag.textContent=String.fromCharCode(0x25CF)+' '+label+' color';ta
 else{tag.textContent='Colored by rarity';tag.style.color='';}
 }
 function renderItems(){
-var box=$('itemList'),s='',L,i,j,f,row,inp,sel,o,tag,b,gone=[];
+var box=$('itemList'),s='',L,i,j,f,row,inp,sel,o,tag,b,gone=[],own=[],ownId={},sm;
 if(ahk){try{s=String(ahk.ItemList()||'');}catch(x){}}
 if(s===lastItems)return;
 lastItems=s;L=lines(s);
 while(box.firstChild)box.removeChild(box.firstChild);
+for(i=0;i<L.length;i++){f=L[i];if(f[4]!=='1'&&!(+f[5])){own.push([f[0],f[1]]);ownId[f[0]]=f[1];}}
 for(i=0;i<L.length;i++){
 f=L[i];if(f[4]==='1'){gone.push(f[1]);continue;}
+sm=(+f[5]&&ownId.hasOwnProperty(f[5]))?f[5]:'';
 row=el('div','irow');
 row.appendChild(icon(f[3]));
-inp=el('input','txtin iname');inp.type='text';inp.maxLength=24;inp.value=f[1];inp.id='in'+f[0];inp.setAttribute('data-item',f[0]);row.appendChild(inp);
+inp=el('input','txtin iname');inp.type='text';inp.maxLength=24;inp.value=f[1];inp.id='in'+f[0];inp.setAttribute('data-item',f[0]);if(sm)inp.disabled=true;row.appendChild(inp);
 sel=el('select','rsel itype');sel.id='it'+f[0];sel.setAttribute('data-item',f[0]);
 for(j=0;j<ITYPES.length;j++){o=el('option','',ITYPES[j][1]);o.value=ITYPES[j][0];sel.appendChild(o);}
-row.appendChild(sel);sel.value=f[2];
-tag=el('span','itag');tag.id='ig'+f[0];setTag(tag,f[2]);row.appendChild(tag);
+row.appendChild(sel);sel.value=f[2];if(sm)sel.disabled=true;
+sel=el('select','rsel isame');sel.id='is'+f[0];sel.setAttribute('data-same',f[0]);sel.title='Same as another item';
+o=el('option','','Its own item');o.value='0';sel.appendChild(o);
+for(j=0;j<own.length;j++){if(own[j][0]===f[0])continue;o=el('option','','Same as '+own[j][1]);o.value=own[j][0];sel.appendChild(o);}
+row.appendChild(sel);sel.value=sm||'0';
+tag=el('span','itag');tag.id='ig'+f[0];
+if(sm){tag.textContent='Counts as '+ownId[sm];tag.style.color='';}else setTag(tag,f[2]);
+row.appendChild(tag);
 b=el('div','btn ghost sm idel');b.setAttribute('data-del',f[0]);b.title='Delete';b.appendChild(el('i','ico',String.fromCharCode(0xE74D)));row.appendChild(b);
 box.appendChild(row);
 }
@@ -5460,6 +5772,13 @@ else toast('Could not delete that item');
 function restoreItems(){
 var k=0;if(ahk){try{k=parseInt(ahk.RestoreItems(),10)||0;}catch(x){}}
 lastItems=null;renderItems();renderEarned();toast(k?('Tracking again · '+k+(k>1?' items':' item')):'Nothing to restore');
+}
+function saveSame(n){
+var id=n.getAttribute('data-same'),v=n.value,ok=0,a=$('in'+id),b=$('in'+v),nm=a?a.value:'This item',tn=b?b.value:'that item';
+if(ahk){try{ok=ahk.SetSame(id,v);}catch(x){}}
+lastItems=null;renderItems();renderEarned();renderTitles();
+if(ok!=1){toast('Could not change that item');return;}
+toast(v==='0'?nm+' is its own item again':nm+' now counts as '+tn);
 }
 function saveItem(id){
 var n=$('in'+id),s=$('it'+id),ok=0;if(!n||!s||!ahk)return;
@@ -5478,7 +5797,7 @@ while(box.firstChild)box.removeChild(box.firstChild);
 if(!L.length){box.appendChild(el('div','desc','Nothing yet. Rewards show up here after each mission, raid or wave while Track rewards is on.'));return;}
 for(i=0;i<L.length;i++){
 f=L[i];c=el('span','echip');c.appendChild(icon(f[3]));
-sp=el('span','en',f[0]);sp.style.color='#'+f[1];c.appendChild(sp);
+sp=el('span','en',f[0]);sp.style.color=ink('#'+f[1]);c.appendChild(sp);
 c.appendChild(el('span','ea',f[2]));
 if(rated&&f[5]==='1')c.appendChild(el('span','er',perHour(parseFloat(f[4])||0,ms)));
 box.appendChild(c);
@@ -5493,12 +5812,13 @@ if(!L.length){box.appendChild(el('div','desc empty','Nothing yet.'));return;}
 for(i=0;i<L.length;i++){
 f=L[i];n=parseInt(f[1],10)||1;parts=[];
 if(+f[2])parts.push(cnum(f[2]/n)+' gold');
+if(+f[11])parts.push(cnum(f[11]/n)+' silver');
 if(+f[3])parts.push(cnum(f[3]/n)+' EXP');
 if(+f[4])parts.push(cnum(f[4]/n)+' gems');
 if(+f[6])parts.push(cnum(f[6]/n)+' BP XP');
 row=el('div','row');info=el('div','grow');
 info.appendChild(el('div','title',f[0]));
-info.appendChild(el('div','desc',(parts.length?parts.join(' · ')+' per round':'No gold, EXP, gems or BP XP read')+(+f[5]?' · '+f[5]+' legendary / mythic':'')));
+info.appendChild(el('div','desc',(parts.length?parts.join(' · ')+' per round':'No gold, silver, EXP, gems or BP XP read')+(+f[5]?' · '+f[5]+' legendary / mythic':'')));
 tm=parseInt(f[7],10)||0;
 if(tm){
 tx='Round time · avg '+mmss(f[8]/tm)+' · best '+mmss(f[9]);
@@ -5578,9 +5898,9 @@ function onPerks(){if(curPage==='perks')renderPerks();return 1;}
 function loadHistory(){
 var s='',days={},res={},maps={},dfs={},i,d,ds=[],rs=[],ms=[],fs=[];
 if(ahk){try{s=String(ahk.HistoryRows()||'');}catch(er){}}
-HIST=lines(s);
+HIST=lines(s);HISTT=new Date().getTime();
 for(i=0;i<HIST.length;i++){
-while(HIST[i].length<8)HIST[i].push('');
+while(HIST[i].length<9)HIST[i].push('');
 d=HIST[i][0].slice(0,10);if(!days[d]){days[d]=1;ds.push(d);}
 if(!res[HIST[i][1]]){res[HIST[i][1]]=1;rs.push(HIST[i][1]);}
 if(HIST[i][6]&&!maps[HIST[i][6]]){maps[HIST[i][6]]=1;ms.push(HIST[i][6]);}
@@ -5609,22 +5929,22 @@ MC.push(f);
 if(day&&f[0].slice(0,10)!==day)continue;
 M.push(f);
 }
-renderChart(MC);renderRarBars(M);
+HM=M;renderChart(MC);renderRarBars(M);
 for(i=0;i<M.length;i++){
 f=M[i];k=f[0].slice(0,10);
-if(!D[k]){D[k]={r:{},n:0,gold:0,exp:0,gems:0,bpxp:0,rare:0};dk.push(k);}
+if(!D[k]){D[k]={r:{},n:0,gold:0,silver:0,exp:0,gems:0,bpxp:0,rare:0};dk.push(k);}
 e=D[k];if(!e.r[f[0]+'|'+f[1]]){e.r[f[0]+'|'+f[1]]=1;e.n++;}
-n=parseInt(f[5],10)||0;typ=f[3];cur=(typ==='gold'||typ==='exp'||typ==='gems'||typ==='bpxp');
+n=parseInt(f[5],10)||0;typ=f[3];cur=(typ==='gold'||typ==='silver'||typ==='exp'||typ==='gems'||typ==='bpxp');
 if(cur)e[typ]+=n;else if(typ!=='chest'&&(f[4]==='legendary'||f[4]==='mythic'))e.rare+=n;
 }
 dk.sort();dk.reverse();
 box=$('hDays');while(box.firstChild)box.removeChild(box.firstChild);
 if(!dk.length){box.appendChild(el('div','desc empty',HIST.length?'Nothing matches these filters.':'No history yet. Rounds are saved to history.csv while Save history is on (Missions).'));}
 else{
-row=el('div','hrow hhead');hcell(row,'Day','hd');hcell(row,'Rounds');hcell(row,'Gold');hcell(row,'EXP');hcell(row,'Gems');hcell(row,'BP XP');hcell(row,'Leg / Myth');box.appendChild(row);
+row=el('div','hrow hhead');hcell(row,'Day','hd');hcell(row,'Rounds');hcell(row,'Gold');hcell(row,'Silver');hcell(row,'EXP');hcell(row,'Gems');hcell(row,'BP XP');hcell(row,'Leg / Myth');box.appendChild(row);
 for(i=0;i<dk.length;i++){
 e=D[dk[i]];row=el('div','hrow');
-hcell(row,dk[i],'hd');hcell(row,e.n);hcell(row,cnum(e.gold),'',TCOL.gold);hcell(row,cnum(e.exp),'',TCOL.exp);hcell(row,cnum(e.gems),'',TCOL.gems);hcell(row,cnum(e.bpxp),'',TCOL.bpxp);hcell(row,e.rare,'',e.rare?'#FFB020':'');
+hcell(row,dk[i],'hd');hcell(row,e.n);hcell(row,cnum(e.gold),'',TCOL.gold);hcell(row,cnum(e.silver),'',TCOL.silver);hcell(row,cnum(e.exp),'',TCOL.exp);hcell(row,cnum(e.gems),'',TCOL.gems);hcell(row,cnum(e.bpxp),'',TCOL.bpxp);hcell(row,e.rare,'',e.rare?rarCol('legendary'):'');
 box.appendChild(row);
 }
 }
@@ -5636,10 +5956,27 @@ for(i=M.length-1;i>=M.length-shown;i--){
 f=M[i];typ=f[3];col=TCOL[typ]||(typ==='chest'?'':rarCol(f[4]));
 row=el('div','hrow');hcell(row,f[0].slice(5,16),'hd');hcell(row,f[1]+(f[6]?' · '+f[6]:''),'hr').title=f[1]+(f[6]?' · '+f[6]+(f[7]?' · '+f[7]:''):'');
 hcell(row,f[2]+(f[4]&&!TCOL[typ]&&typ!=='chest'?' · '+f[4]:''),'hg',col);
+if(typ==='perk'&&!GD.perks[f[2]]&&f[8])row.appendChild(nameSel(i,f[4]));
 hcell(row,TCOL[typ]?cnum(f[5]):String.fromCharCode(0x00D7)+f[5]);
 box.appendChild(row);
 }
 $('hNote').textContent=HIST.length?(HIST.length+' rows loaded from history.csv'+(HIST.length>=10000?' (the newest 10,000)':'')):'';
+}
+function nameSel(i,rar){
+var sel=el('select','rsel hname'),o,k,list=[],j,known=!!prCol(rar);
+sel.setAttribute('data-h',String(i));sel.title='Name this perk';
+o=el('option','','Name it...');o.value='';sel.appendChild(o);
+for(k in GD.perks){if(GD.perks.hasOwnProperty(k)&&(!known||GD.perks[k].r===rar))list.push(k);}
+list.sort();
+for(j=0;j<list.length;j++){o=el('option','',list[j]);o.value=list[j];sel.appendChild(o);}
+return sel;
+}
+function namePerk(sel){
+var f=HM[parseInt(sel.getAttribute('data-h'),10)],v=sel.value,ok=0;
+if(!f||!v)return;
+if(ahk){try{ok=ahk.NamePerkRow(f[0],f[1],f[8],f[4],v);}catch(x){}}
+if(ok==1){loadHistory();renderEarned();toast('Named · '+v+' (counted on Perks)');}
+else{sel.value='';toast('Could not name that row. Close history.csv if Excel has it open.');}
 }
 function onGh(msg,manual){$('ghState').textContent=String(msg);if(manual==1&&ghAsk)toast(String(msg));return 1;}
 function ghCheck(){var ok=0;if(ahk){try{ok=ahk.GhCheck();}catch(er){}}if(ok==1){ghAsk=true;}else toast('Already checking');}
@@ -5898,6 +6235,10 @@ if((n=up(t,'sopt'))){k=n.parentNode.getAttribute('data-key');v=n.getAttribute('d
 if((n=up(t,'popt'))){setPF(n.getAttribute('data-f'));return;}
 if((n=up(t,'idel'))){delItem(n);return;}
 if(up(t,'irestore')){restoreItems();return;}
+if((n=up(t,'nchip'))){delName(n);return;}
+if((n=up(t,'achip'))){toggleChip(n);return;}
+if(up(t,'dcnadd')){addName();return;}
+if((n=up(t,'gobtn'))){showPage(n.getAttribute('data-go'));return;}
 if((n=up(t,'pchip'))){k=n.getAttribute('data-perk');PSEL=(PSEL===k)?'':k;renderPerks();return;}
 if((n=up(t,'wishbtn'))){toggleWish(n);return;}
 if(up(t,'pclose')){PSEL='';renderPerks();return;}
@@ -5932,7 +6273,7 @@ if((n=up(t,'mopt'))){k=n.getAttribute('data-mode');if(k&&k!==S.hookMode){save('h
 if((n=up(t,'htile'))){k=n.getAttribute('data-hook');if(HOOKS[k]&&k!==S.hookSide){save('hookSide',k);syncHookUI();toast(HOOKS[k][0]+' · '+hkeys(k));}return;}
 if((n=up(t,'tile'))){
 k=n.getAttribute('data-theme');
-if(k){if(k!==S.theme){applyTheme(k);save('theme',k);toast('Theme · '+THEMES[k].name);}return;}
+if(k){if(k!==S.theme){applyTheme(k);reColor();save('theme',k);toast('Theme · '+THEMES[k].name);}return;}
 k=n.getAttribute('data-weather');
 if(k&&k!==S.weather){save('weather',k);setWeather(k);syncWeatherUI();toast('Weather · '+wName(k));}
 return;
@@ -5953,6 +6294,8 @@ if(t.id==='pLvl'){PLVL=parseInt(t.value,10)||0;renderPerks();return;}
 if(t.id==='qDiff'||t.id==='skDiff'){QD=t.value;$('qDiff').value=QD;$('skDiff').value=QD;renderPlanner();return;}
 if(t.id==='dRaid'){fillRaidDiffs();renderDrops();return;}
 if(t.id==='dMap'||t.id==='dDiff'||t.id==='dRDiff'){renderDrops();return;}
+if(t.getAttribute('data-same')){saveSame(t);return;}
+if(t.getAttribute('data-h')){namePerk(t);return;}
 if(t.getAttribute('data-item')){saveItem(t.getAttribute('data-item'));return;}
 if((' '+t.className+' ').indexOf(' csel ')>-1){
 var ci=parseInt(t.getAttribute('data-i'),10);if(!C[ci])return;
@@ -5974,6 +6317,7 @@ else if(t.id==='shareIn')importCode();
 else if(t.id==='bpTier'||t.id==='bpXp'||t.id==='bpMax')setBp();
 else if(t.id==='gTarget')addGoal();
 else if(t.id==='dcIn')dcSave();
+else if(t.id==='dcName')addName();
 else if(t.getAttribute&&t.getAttribute('data-item'))t.blur();
 },false);
 document.addEventListener('keyup',function(e){
@@ -6144,7 +6488,7 @@ NexusJS3() {
     return "
     (
 var PSEL='',PT='',PLVL=0,QS='bp',QD='',CM='gold',HV=-1,CH={days:[],vals:[],mx:0},WH=['','','',''],CW=580,CHH=170;
-var GTYPES=[['gold','Gold'],['exp','EXP'],['gems','Gems'],['bpxp','BP XP'],['rounds','Rounds'],['tier','Battle pass tier'],['perk','A perk']];
+var GTYPES=[['gold','Gold'],['silver','Silver'],['exp','EXP'],['gems','Gems'],['bpxp','BP XP'],['rounds','Rounds'],['tier','Battle pass tier'],['perk','A perk']];
 var WDAY=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 var RAIDS=[['Trost','Trost · Attack Titan'],['Shiganshina','Shiganshina · Armored Titan'],['Shiganshina 2','Shiganshina · Colossal Titan'],['Stohess','Stohess · Female Titan']];
 function fillOpts(sel,list,val){var i,o,has=false;while(sel.firstChild)sel.removeChild(sel.firstChild);for(i=0;i<list.length;i++){o=el('option','',list[i][1]);o.value=list[i][0];sel.appendChild(o);if(list[i][0]===val)has=true;}sel.value=has?val:(list.length?list[0][0]:'');}
@@ -6173,7 +6517,7 @@ fillOpts($('dMap'),pairs(mapNames()),WH[0]);fillOpts($('dDiff'),pairs(GD.diffs),
 for(i=0;i<RAIDS.length;i++){if(GD.raids[RAIDS[i][0]])rs.push(RAIDS[i]);}
 fillOpts($('dRaid'),rs,'');fillRaidDiffs();
 $('qPrest').value=S.prestige?String(S.prestige):'';
-goalTypeUI();
+goalTypeUI();fillNames();
 cv.onmousemove=chartMove;
 cv.onmouseleave=function(){setC($('hTip'),'show',false);if(HV!==-1){HV=-1;drawChart();}};
 }
@@ -6308,7 +6652,7 @@ else if(f[3]===CM)vals[idx[k]]+=parseInt(f[5],10)||0;
 for(i=0;i<vals.length;i++){if(vals[i]>mx)mx=vals[i];}
 CH={days:days,vals:vals,mx:mx};HV=-1;setC($('hTip'),'show',false);drawChart();
 }
-function chartMetric(v){return CM==='rounds'?v+(v===1?' round':' rounds'):cnum(v)+(CM==='gold'?' gold':(CM==='exp'?' EXP':' BP XP'));}
+function chartMetric(v){return CM==='rounds'?v+(v===1?' round':' rounds'):cnum(v)+(CM==='gold'?' gold':(CM==='silver'?' silver':(CM==='exp'?' EXP':' BP XP')));}
 function roundTop(g,x,y,w,h,r){g.beginPath();g.moveTo(x,y+h);g.lineTo(x,y+r);g.arcTo(x,y,x+r,y,r);g.lineTo(x+w-r,y);g.arcTo(x+w,y,x+w,y+r,r);g.lineTo(x+w,y+h);g.closePath();g.fill();}
 function drawChart(){
 var cv=$('hChart'),g,b=(Z||1)*(DPR||1),top=20,bot=CHH-22,n=CH.vals.length,slot=CW/(n||1),bw=Math.min(24,slot*0.62),i,x,y,h,v,mx=CH.mx,th=T||THEMES.midnight,bi=-1,by=0;
@@ -6358,15 +6702,16 @@ box.appendChild(row);
 }
 }
 function renderSessions(){
-var box=$('hSess'),L=[],i,f,row,m;
+var box=$('hSess'),L=[],i,f,row,m,sv=false;
 if(ahk){try{L=lines(ahk.SessionRows());}catch(x){}}
 while(box.firstChild)box.removeChild(box.firstChild);
 if(!L.length){box.appendChild(el('div','desc empty','No sessions saved yet.'));return;}
-row=el('div','hrow hhead');hcell(row,'Started','hd');hcell(row,'Length');hcell(row,'Rounds');hcell(row,'Gold');hcell(row,'EXP');hcell(row,'BP XP');hcell(row,'Best drop','hg');box.appendChild(row);
+for(i=0;i<L.length;i++){if(+L[i][11])sv=true;}
+row=el('div','hrow hhead');hcell(row,'Started','hd');hcell(row,'Length');hcell(row,'Rounds');hcell(row,'Gold');if(sv)hcell(row,'Silver');hcell(row,'EXP');hcell(row,'BP XP');hcell(row,'Best drop','hg');box.appendChild(row);
 for(i=L.length-1;i>=0&&i>=L.length-30;i--){
 f=L[i];m=parseInt(f[2],10)||0;
 row=el('div','hrow');hcell(row,String(f[0]).slice(5,16),'hd');hcell(row,durTxt(m));hcell(row,f[3]);
-hcell(row,cnum(f[4]),'',TCOL.gold);hcell(row,cnum(f[5]),'',TCOL.exp);hcell(row,cnum(f[7]),'',TCOL.bpxp);
+hcell(row,cnum(f[4]),'',TCOL.gold);if(sv)hcell(row,cnum(f[11]),'',TCOL.silver);hcell(row,cnum(f[5]),'',TCOL.exp);hcell(row,cnum(f[7]),'',TCOL.bpxp);
 hcell(row,f[9]||'-','hg').title=(f[9]||'')+(f[10]?' · '+f[10]:'');
 box.appendChild(row);
 }
@@ -6486,6 +6831,53 @@ hcell(row,pct(rows[i][1]));hcell(row,oneIn(rows[i][1]),'hr');box.appendChild(row
 }
 }
 function byChance(a,b){return b[1]-a[1];}
+function binTail(n,k,p){
+var lp=[],i,mx=-Infinity,lo=0,hi=0,tot=0,v,q=1-p,r;
+if(!(p>0))return [1,k>0?0:1];
+if(!(q>0))return [k>=n?1:0,1];
+r=Math.log(p/q);lp[0]=n*Math.log(q);
+for(i=0;i<n;i++)lp[i+1]=lp[i]+Math.log((n-i)/(i+1))+r;
+for(i=0;i<=n;i++){if(lp[i]>mx)mx=lp[i];}
+for(i=0;i<=n;i++){v=Math.exp(lp[i]-mx);tot+=v;if(i<=k)lo+=v;if(i>=k)hi+=v;}
+return [lo/tot,hi/tot];
+}
+function luckWord(n,k,pc){
+var t,e;
+if(n<1)return ['-',''];
+k=Math.min(k,n);t=binTail(n,k,Math.min(1,pc/100));e=n*pc/100;
+if(k>e&&t[1]<0.05)return ['Luckier','#22C55E'];
+if(k<e&&t[0]<0.05)return ['Less lucky','#E5484D'];
+return ['As expected',''];
+}
+function histRows(){var now=new Date().getTime(),s='',i;if(HISTT&&now-HISTT<30000)return HIST;if(ahk){try{s=String(ahk.HistoryRows()||'');}catch(x){}}HIST=lines(s);for(i=0;i<HIST.length;i++){while(HIST[i].length<9)HIST[i].push('');}HISTT=now;return HIST;}
+function renderLuck(mp,df,lk,prs,its){
+var box=$('lkList'),H=histRows(),i,f,k,n,r,lab,rk={},rounds=0,per={},pt=0,skip=0,got={},row,w,c,want={},list=[];
+for(i=0;i<prs.length;i++)want[prs[i][0]]=1;
+for(i=0;i<H.length;i++){
+f=H[i];if(f[6]!==mp||f[7]!==df)continue;
+k=f[0]+'|'+f[1];if(!rk[k]){rk[k]=1;rounds++;}
+n=parseInt(f[5],10)||0;
+if(f[3]==='perk'||/divine fragment/i.test(f[2])){
+r=f[3]==='perk'?(GD.perks[f[2]]?GD.perks[f[2]].r:f[4]):'divine';
+lab=r==='divine'?'Divine Fragment':(r?r.charAt(0).toUpperCase()+r.slice(1)+' Perk':'');
+if(want[lab]){per[lab]=(per[lab]||0)+n;pt+=n;}else skip+=n;
+}else{lab=String(f[2]).toLowerCase();if(!got[lab])got[lab]={};got[lab][k]=1;}
+}
+$('lkTitle').textContent='Your drops vs. the odds · '+mp+' · '+df;
+while(box.firstChild)box.removeChild(box.firstChild);
+if(!rounds){$('lkNote').textContent='No rounds in history.csv with '+mp+' and '+df+' yet. Pick your map and difficulty on Home before you play, so rounds are saved with them.';return;}
+$('lkNote').textContent=fmtInt(rounds)+(rounds===1?' round':' rounds')+' and '+fmtInt(pt)+(pt===1?' perk':' perks')+' saved with this map and difficulty. The game odds use luck '+lk+' from above. Luckier or Less lucky means a result this far from the odds happens less than 5% of the time by chance.'+(skip?' '+fmtInt(skip)+(skip===1?' perk':' perks')+' with a rarity not in this table left out.':'')+(rounds<20?' Under 20 rounds the numbers still move a lot.':'');
+row=el('div','hrow hhead');hcell(row,'Drop','hg');hcell(row,'Game');hcell(row,'You');hcell(row,'','hr');box.appendChild(row);
+for(i=0;i<prs.length;i++)list.push([prs[i][0],prs[i][1],per[prs[i][0]]||0,pt,' of '+fmtInt(pt)+' perks']);
+for(i=0;i<its.length;i++){c=0;lab=its[i][0].toLowerCase();if(got[lab]){for(k in got[lab]){if(got[lab].hasOwnProperty(k))c++;}}list.push([its[i][0],Math.min(100,its[i][1]),c,rounds,' of '+fmtInt(rounds)+' rounds']);}
+for(i=0;i<list.length;i++){
+f=list[i];w=luckWord(f[3],f[2],f[1]);
+row=el('div','hrow');hcell(row,f[0],'hg');hcell(row,pct(f[1]));
+c=hcell(row,f[3]?pct(f[2]*100/f[3]):'-');c.title=fmtInt(f[2])+f[4];
+hcell(row,w[0],'hr',w[1]?ink(w[1]):'');
+box.appendChild(row);
+}
+}
 function renderDrops(){
 var mp=$('dMap').value,df=$('dDiff').value,lk=parseFloat($('dLuck').value),box=$('dList'),od=GD.odds[df]||{},first='',sum=0,o={},k,v,i,rows=[],items=[],tb,raid,rdf,c,list,tot,w,chs=[['Free','Raider\'s Chest (free)'],['Premium','Emperor\'s Trove (premium)']];
 if(!(lk>0&&lk<=100))lk=1;
@@ -6499,7 +6891,7 @@ for(k in tb){if(tb.hasOwnProperty(k))items.push([k,tb[k]*lk,true]);}
 items.sort(byChance);
 $('dTitle').textContent='Missions · '+mp+' · '+df+(lk!==1?' · luck '+lk:'');
 while(box.firstChild)box.removeChild(box.firstChild);
-dSection(box,'Perk rarity',rows);dSection(box,'Item drops',items);
+dSection(box,'Perk rarity',rows);dSection(box,'Item drops',items);renderLuck(mp,df,lk,rows,items);
 box=$('dRaidList');while(box.firstChild)box.removeChild(box.firstChild);
 raid=GD.raids[$('dRaid').value];rdf=$('dRDiff').value;
 for(c=0;c<chs.length;c++){
@@ -6509,7 +6901,49 @@ for(i=0;i<list.length;i++)list[i][1]=tot>0?list[i][1]*100/tot:0;
 list.sort(byChance);dSection(box,chs[c][1],list);
 }
 }
-function renderAlerts(){var s='';if(ahk){try{s=String(ahk.WebhookInfo()||'');}catch(x){}}$('dcInfo').textContent=s?'Connected · '+s:'No webhook set';renderSounds();}
+function renderAlerts(){var s='';if(ahk){try{s=String(ahk.WebhookInfo()||'');}catch(x){}}$('dcInfo').textContent=s?'Connected · '+s:'No webhook set';$('dcState').textContent=s?'Webhook set':'No webhook';setC($('dcDot'),'on',!!s);renderSounds();}
+function renderDiscord(){renderAlerts();renderChips('dcRarChips','dcRars');renderNames();}
+var DRAR=[['common','Common'],['uncommon','Uncommon'],['rare','Rare'],['epic','Epic'],['legendary','Legendary'],['mythic','Mythic'],['divine','Divine']];
+function listOn(k,r){return (','+S[k]+',').indexOf(','+r+',')>-1;}
+function renderChips(id,k){
+var box=$(id),i,c,on,col,r;if(!box)return;
+while(box.firstChild)box.removeChild(box.firstChild);
+for(i=0;i<DRAR.length;i++){
+r=DRAR[i][0];on=listOn(k,r);col=rarCol(r)||prCol(r)||'#9CA3AF';
+c=el('span','rchip achip'+(on?'':' off'),DRAR[i][1]);c.setAttribute('data-r',r);c.setAttribute('data-k',k);
+c.style.color=col;c.style.borderColor=on?rgba(col,.7):'transparent';c.style.backgroundColor=rgba(col,on?.14:.06);
+box.appendChild(c);
+}
+}
+function toggleChip(n){
+var k=n.getAttribute('data-k'),r=n.getAttribute('data-r'),a=[],i,on,nm='';
+for(i=0;i<DRAR.length;i++){on=listOn(k,DRAR[i][0]);if(DRAR[i][0]===r){on=!on;nm=DRAR[i][1]+(on?' on':' off');}if(on)a.push(DRAR[i][0]);}
+save(k,a.join(','));renderChips(k==='dcRars'?'dcRarChips':'sndRarChips',k);
+toast((k==='dcRars'?'Discord · ':'Rare drop sound · ')+nm);
+}
+function dcNameList(){var a=String(S.dcNames||'').split('|'),o=[],i;for(i=0;i<a.length;i++){if(a[i])o.push(a[i]);}return o;}
+function renderNames(){
+var box=$('dcNameChips'),a=dcNameList(),i,c;
+while(box.firstChild)box.removeChild(box.firstChild);
+if(!a.length){box.appendChild(el('div','desc empty','No names yet.'));return;}
+for(i=0;i<a.length;i++){c=el('span','pchip nchip',a[i]);c.setAttribute('data-n',a[i]);c.title='Click to remove';c.appendChild(el('span','pc',String.fromCharCode(0x00D7)));box.appendChild(c);}
+}
+function addName(){
+var v=String($('dcName').value||'').replace(/[|\t\r\n]/g,' ').replace(/^\s+|\s+$/g,'').slice(0,30),a=dcNameList(),i;
+if(v.length<3){toast('Type at least 3 letters of a perk or item name');return;}
+for(i=0;i<a.length;i++){if(a[i].toLowerCase()===v.toLowerCase()){toast('Already on the list');return;}}
+if(a.length>=20){toast('You can have up to 20 names');return;}
+a.push(v);save('dcNames',a.join('|'));$('dcName').value='';renderNames();toast('Discord · posting drops named '+v);
+}
+function delName(n){var v=n.getAttribute('data-n'),a=dcNameList(),o=[],i;for(i=0;i<a.length;i++){if(a[i]!==v)o.push(a[i]);}save('dcNames',o.join('|'));renderNames();toast('Removed · '+v);}
+function fillNames(){
+var box=$('dcNameList'),seen={},a=[],k,m,d,i,o;
+for(k in GD.perks){if(GD.perks.hasOwnProperty(k)){a.push(k);seen[k]=1;}}
+for(m in GD.drops){for(d in GD.drops[m]){for(k in GD.drops[m][d]){if(!seen[k]){seen[k]=1;a.push(k);}}}}
+for(d in GD.ddrops){for(k in GD.ddrops[d]){if(!seen[k]){seen[k]=1;a.push(k);}}}
+a.sort();
+for(i=0;i<a.length;i++){o=el('option');o.value=a[i];box.appendChild(o);}
+}
 function dcSave(){
 var v=String($('dcIn').value||'').replace(/^\s+|\s+$/g,''),ok=0,clip=false;
 if(!v){try{v=String(ahk.ClipText()||'');}catch(x){}clip=true;}
